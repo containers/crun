@@ -1095,6 +1095,111 @@ open_mount_target (libcrun_container_t *container, const char *target_rel, libcr
   return safe_openat (rootfsfd, rootfs, target_rel, O_PATH | O_CLOEXEC, 0, err);
 }
 
+/* Open the topmost mount on the directory TARGETFD refers to, without
+   resolving its path again.  ".." at the root of a lookup stays on the same
+   directory, but it enters whatever is mounted there.  */
+static int
+open_mount_over_dir (int targetfd, const char *target, libcrun_error_t *err)
+{
+  cleanup_close int rootfd = -1;
+  cleanup_close int cwdfd = -1;
+  cleanup_close int fd = -1;
+  int saved_errno;
+
+  fd = syscall_openat2 (targetfd, "..", O_PATH | O_DIRECTORY | O_CLOEXEC, 0, RESOLVE_IN_ROOT);
+  if (LIKELY (fd >= 0))
+    return get_and_reset (&fd);
+
+  /* openat2 might be missing, or fail with EAGAIN because of a concurrent
+     rename.  Achieve the same with chroot.  */
+  rootfd = open ("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+  if (UNLIKELY (rootfd < 0))
+    return crun_make_error (err, errno, "open `/`");
+
+  cwdfd = open (".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+  if (UNLIKELY (cwdfd < 0))
+    return crun_make_error (err, errno, "open current directory");
+
+  if (UNLIKELY (fchdir (targetfd) < 0))
+    return crun_make_error (err, errno, "fchdir `%s`", target);
+
+  if (UNLIKELY (chroot (".") < 0))
+    {
+      saved_errno = errno;
+      if (UNLIKELY (fchdir (cwdfd) < 0))
+        return crun_make_error (err, errno, "restore the current directory");
+      return crun_make_error (err, saved_errno, "chroot `%s`", target);
+    }
+
+  fd = open ("/..", O_PATH | O_DIRECTORY | O_CLOEXEC);
+  saved_errno = errno;
+
+  if (UNLIKELY (fchdir (rootfd) < 0 || chroot (".") < 0 || fchdir (cwdfd) < 0))
+    return crun_make_error (err, errno, "restore the root directory");
+
+  if (UNLIKELY (fd < 0))
+    return crun_make_error (err, saved_errno, "open mount on `%s`", target);
+
+  return get_and_reset (&fd);
+}
+
+static int get_procfd (struct private_data_s *data, libcrun_error_t *err);
+
+static int
+read_fd_path (libcrun_container_t *container, int fd, char **out, libcrun_error_t *err)
+{
+  proc_fd_path_t fd_path;
+  int procfd;
+
+  procfd = get_procfd (get_private_data (container), err);
+  if (UNLIKELY (procfd < 0))
+    return procfd;
+
+  get_self_fd_path (fd_path, fd);
+  return safe_readlinkat (procfd, fd_path, out, 0, err);
+}
+
+/* Open what was just mounted on TARGETFD.  */
+static int
+reopen_mount_target (libcrun_container_t *container, int targetfd, const char *target, libcrun_error_t *err)
+{
+  cleanup_free char *expected_path = NULL;
+  cleanup_free char *path = NULL;
+  cleanup_close int fd = -1;
+  struct stat st;
+  int ret;
+
+  if (targetfd < 0)
+    return open_mount_target (container, target, err);
+
+  if (UNLIKELY (fstat (targetfd, &st) < 0))
+    return crun_make_error (err, errno, "fstat `%s`", target);
+
+  if (S_ISDIR (st.st_mode))
+    return open_mount_over_dir (targetfd, target, err);
+
+  /* There is no way to get from a file to what is mounted on it, other than
+     looking it up by name.  Comparing the paths catches a lookup that led
+     elsewhere, but a concurrent rename can still defeat it.  This is only
+     reached when open_tree(2) or move_mount(2) is not usable.  */
+  fd = open_mount_target (container, target, err);
+  if (UNLIKELY (fd < 0))
+    return fd;
+
+  ret = read_fd_path (container, targetfd, &expected_path, err);
+  if (UNLIKELY (ret < 0))
+    return ret;
+
+  ret = read_fd_path (container, fd, &path, err);
+  if (UNLIKELY (ret < 0))
+    return ret;
+
+  if (UNLIKELY (strcmp (path, expected_path) != 0))
+    return crun_make_error (err, 0, "mount target `%s` was moved while it was being opened", target);
+
+  return get_and_reset (&fd);
+}
+
 /* Attempt to open a mount of the specified type.  */
 static int
 fsopen_mount (const char *type, const char *source_name, const char *labeltype, const char *label, const char *data)
@@ -1855,6 +1960,8 @@ sysfs_userns_fallback (libcrun_container_t *container, const char *target,
       ret = fs_move_mount_to (mountfd, targetfd, NULL);
       if (UNLIKELY (ret < 0))
         return crun_make_error (err, errno, "move mount `/sys` to `%s`", real_target);
+
+      sysfd = get_and_reset (&mountfd);
     }
   else
     {
@@ -1874,14 +1981,11 @@ sysfs_userns_fallback (libcrun_container_t *container, const char *target,
         ret = mount ("/sys", real_target, NULL, MS_BIND | MS_REC, NULL);
       if (UNLIKELY (ret < 0))
         return crun_make_error (err, errno, "bind mount `/sys` from the host");
-    }
 
-  sysfd = open_mount_target (container, target, err);
-  if (UNLIKELY (sysfd < 0))
-    return sysfd;
+      sysfd = reopen_mount_target (container, targetfd, target, err);
+      if (UNLIKELY (sysfd < 0))
+        return sysfd;
 
-  if (mountfd < 0)
-    {
       ret = make_submounts_readonly (container, sysfd, target, err);
       if (UNLIKELY (ret < 0))
         return ret;
@@ -2028,16 +2132,20 @@ schedule_or_do_remount (libcrun_container_t *container, int *fd, int targetfd,
   return 0;
 }
 
+/* If MOUNTFD is not NULL, on success it is set to a new reference to the
+   mount, which the caller must close, or left untouched if there is none.
+   It is not modified on errors.  */
 static int
-do_mount (libcrun_container_t *container, const char *source, int targetfd,
-          const char *target, const char *fstype, unsigned long mountflags, const void *data,
-          int extra_flags, libcrun_error_t *err)
+do_mount_get_fd (libcrun_container_t *container, const char *source, int targetfd,
+                 const char *target, const char *fstype, unsigned long mountflags, const void *data,
+                 int extra_flags, int *mountfd, libcrun_error_t *err)
 {
   cleanup_free char *data_with_label = NULL;
   const char *data_without_label = data;
   proc_fd_path_t target_buffer;
   const char *context_type = NULL;
   cleanup_close int ms_move_fd = -1;
+  cleanup_close int mountfd_ref = -1;
   const char *real_target = target;
   bool single_instance = false;
   bool needs_remount = false;
@@ -2079,8 +2187,8 @@ do_mount (libcrun_container_t *container, const char *source, int targetfd,
         return crun_make_error (err, errno, "move mount `%s` to `%s`", source, target);
       mountflags &= ~MS_MOVE;
 
-      /* We need to reopen the path as the previous targetfd is underneath the new mountpoint.  */
-      ms_move_fd = open_mount_target (container, target, err);
+      /* We need to reopen the target as the previous targetfd is underneath the new mountpoint.  */
+      ms_move_fd = reopen_mount_target (container, targetfd, target, err);
       if (UNLIKELY (ms_move_fd < 0))
         return ms_move_fd;
       targetfd = ms_move_fd;
@@ -2118,12 +2226,16 @@ do_mount (libcrun_container_t *container, const char *source, int targetfd,
                 ret = fs_move_mount_to (bindfd, targetfd, NULL);
               if (ret < 0)
                 crun_error_release (&tmp_err);
+              else
+                fd = get_and_reset (&bindfd);
             }
           else
             {
               cleanup_close int newfs = fsopen_mount (fstype, source, context_type, label, data_without_label);
               if (newfs >= 0)
                 ret = fs_move_mount_to (newfs, targetfd, NULL);
+              if (ret == 0)
+                fd = get_and_reset (&newfs);
             }
         }
 
@@ -2164,10 +2276,14 @@ do_mount (libcrun_container_t *container, const char *source, int targetfd,
 
       if (targetfd >= 0)
         {
-          /* We need to reopen the path as the previous targetfd is underneath the new mountpoint.  */
-          fd = open_mount_target (container, target, err);
-          if (UNLIKELY (fd < 0))
-            return fd;
+          /* The previous targetfd is underneath the new mountpoint.  Without a
+             fd for the mount itself, we need to open what is on top of it.  */
+          if (fd < 0)
+            {
+              fd = reopen_mount_target (container, targetfd, target, err);
+              if (UNLIKELY (fd < 0))
+                return fd;
+            }
 
           /* We are replacing the rootfs, reopen it.  */
           if (is_empty_string (target))
@@ -2209,6 +2325,15 @@ do_mount (libcrun_container_t *container, const char *source, int targetfd,
       needs_remount = true;
     }
 
+  /* A deferred remount takes ownership of fd, so keep a separate reference
+     for the caller.  */
+  if (mountfd && fd >= 0)
+    {
+      mountfd_ref = fcntl (fd, F_DUPFD_CLOEXEC, 0);
+      if (UNLIKELY (mountfd_ref < 0))
+        return crun_make_error (err, errno, "dup mount fd for `%s`", target);
+    }
+
   if (needs_remount && ! (extra_flags & MOUNT_NO_REMOUNT))
     {
       ret = schedule_or_do_remount (container, &fd, targetfd, target,
@@ -2217,7 +2342,18 @@ do_mount (libcrun_container_t *container, const char *source, int targetfd,
         return ret;
     }
 
+  if (mountfd_ref >= 0)
+    *mountfd = get_and_reset (&mountfd_ref);
+
   return ret;
+}
+
+static int
+do_mount (libcrun_container_t *container, const char *source, int targetfd,
+          const char *target, const char *fstype, unsigned long mountflags, const void *data,
+          int extra_flags, libcrun_error_t *err)
+{
+  return do_mount_get_fd (container, source, targetfd, target, fstype, mountflags, data, extra_flags, NULL, err);
 }
 
 static void
@@ -2311,14 +2447,13 @@ do_mount_cgroup_systemd_v1 (libcrun_container_t *container, const char *source, 
 
   mountflags = mountflags & ~MS_BIND;
 
-  ret = do_mount (container, source, targetfd, target, "tmpfs", mountflags, "size=1024k", LABEL_NONE, err);
+  /* Get a reference to the newly created cgroup directory.  */
+  ret = do_mount_get_fd (container, source, targetfd, target, "tmpfs", mountflags, "size=1024k", LABEL_NONE,
+                         &tmpfsdirfd, err);
   if (UNLIKELY (ret < 0))
     return ret;
-
-  /* Get a reference to the newly created cgroup directory.  */
-  tmpfsdirfd = open_mount_target (container, target, err);
   if (UNLIKELY (tmpfsdirfd < 0))
-    return tmpfsdirfd;
+    return crun_make_error (err, 0, "internal error: no fd for the cgroup mount `%s`", target);
   targetfd = tmpfsdirfd;
 
   ret = mkdirat (targetfd, subsystem, 0755);
@@ -2347,14 +2482,12 @@ do_mount_cgroup_v1 (libcrun_container_t *container, const char *source, int targ
   cleanup_close int tmpfsdirfd = -1;
   char *saveptr = NULL;
 
-  ret = do_mount (container, source, targetfd, target, "tmpfs", mountflags & ~MS_RDONLY, "size=1024k", LABEL_MOUNT,
-                  err);
+  ret = do_mount_get_fd (container, source, targetfd, target, "tmpfs", mountflags & ~MS_RDONLY, "size=1024k",
+                         LABEL_MOUNT, &tmpfsdirfd, err);
   if (UNLIKELY (ret < 0))
     return ret;
-
-  tmpfsdirfd = open_mount_target (container, target, err);
   if (UNLIKELY (tmpfsdirfd < 0))
-    return tmpfsdirfd;
+    return crun_make_error (err, 0, "internal error: no fd for the cgroup mount `%s`", target);
   targetfd = tmpfsdirfd;
 
   {
@@ -3248,10 +3381,10 @@ prepare_sysfs_or_proc_mount (libcrun_container_t *container, const char *target,
 }
 
 static int
-handle_tmpcopyup (libcrun_container_t *container, const char *rootfs, const char *target,
-                  int copy_from_fd, libcrun_error_t *err)
+handle_tmpcopyup (libcrun_container_t *container, const char *target, int mountfd, int copy_from_fd,
+                  libcrun_error_t *err)
 {
-  int destfd, ret;
+  int destfd, procfd, ret;
   cleanup_close int tmpfd = copy_from_fd;
 
   target = consume_slashes (target);
@@ -3259,13 +3392,20 @@ handle_tmpcopyup (libcrun_container_t *container, const char *rootfs, const char
   if (is_empty_string (target))
     return crun_make_error (err, 0, "tmpcopyup on `/` is not supported");
 
-  destfd = safe_openat (get_private_data (container)->rootfsfd, rootfs, target,
-                        O_CLOEXEC | O_DIRECTORY, 0, err);
+  if (UNLIKELY (mountfd < 0))
+    return crun_make_error (err, 0, "internal error: no fd for the tmpcopyup mount `%s`", target);
+
+  procfd = get_procfd (get_private_data (container), err);
+  if (UNLIKELY (procfd < 0))
+    return procfd;
+
+  /* mountfd is opened with O_PATH, reopen the fd so it can write.  */
+  destfd = openat (mountfd, ".", O_CLOEXEC | O_DIRECTORY);
   if (UNLIKELY (destfd < 0))
-    return crun_error_wrap (err, "open `%s` to write for tmpcopyup", target);
+    return crun_make_error (err, errno, "open `%s` to write for tmpcopyup", target);
 
   // copy_recursive_fd_to_fd closes tmpfd and destfd
-  ret = copy_recursive_fd_to_fd (tmpfd, destfd, target, target, err);
+  ret = copy_recursive_fd_to_fd (procfd, tmpfd, destfd, target, target, err);
   tmpfd = -1;
   return ret;
 }
@@ -3369,6 +3509,7 @@ process_single_mount (libcrun_container_t *container, const char *rootfs,
   mode_t src_mode = S_IFDIR;
   cleanup_close int copy_from_fd = -1;
   cleanup_close int targetfd = -1;
+  cleanup_close int mountfd = -1;
   bool mounted = false;
   bool is_sysfs_or_proc;
   uint64_t rec_clear = 0;
@@ -3605,6 +3746,7 @@ process_single_mount (libcrun_container_t *container, const char *rootfs,
             }
 
           mounted = true;
+          mountfd = get_and_reset (&source_mountfd);
 
           if (is_empty_string (target))
             {
@@ -3660,7 +3802,7 @@ process_single_mount (libcrun_container_t *container, const char *rootfs,
         {
           int extra_flags = get_mount_label_how (type, is_sysfs_or_proc) | remount_how;
 
-          ret = do_mount (container, source, targetfd, target, type, flags, data, extra_flags, err);
+          ret = do_mount_get_fd (container, source, targetfd, target, type, flags, data, extra_flags, &mountfd, err);
           if (UNLIKELY (ret < 0))
             return ret;
         }
@@ -3669,7 +3811,7 @@ process_single_mount (libcrun_container_t *container, const char *rootfs,
   if (copy_from_fd >= 0)
     {
       // handle_tmpcopyup closes copy_from_fd
-      ret = handle_tmpcopyup (container, rootfs, target, copy_from_fd, err);
+      ret = handle_tmpcopyup (container, target, mountfd, copy_from_fd, err);
       copy_from_fd = -1;
       if (UNLIKELY (ret < 0))
         return ret;
