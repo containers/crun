@@ -18,6 +18,8 @@
 import sys
 import errno
 import copy
+import ctypes
+import errno
 import threading
 import functools
 import importlib.util
@@ -634,6 +636,45 @@ def test_mount_rro():
         if a is None or "ro" not in a:
             return -1
     return 0
+
+def test_mount_rro_no_redirect():
+    """Verify rro is applied to the new mount and not to where its target leads to after the mount."""
+    if subprocess.call([get_init_path(), "check-feature", "open_tree"]) != 0 or \
+       subprocess.call([get_init_path(), "check-feature", "move_mount"]) != 0:
+        return (77, "requires open_tree and move_mount syscalls")
+
+    # There is no libc wrapper to probe for mount_setattr on older systems.
+    ctypes.CDLL(None, use_errno=True).syscall(442, -1, b"", 0, None, 0)
+    if ctypes.get_errno() == errno.ENOSYS:
+        return (77, "requires the mount_setattr syscall")
+
+    def prepare_rootfs(rootfs):
+        os.makedirs(os.path.join(rootfs, "dir"))
+        os.makedirs(os.path.join(rootfs, "other"))
+        os.symlink(".", os.path.join(rootfs, "dir", "x"))
+        os.symlink("dir/x", os.path.join(rootfs, "link"))
+
+    source = tempfile.mkdtemp(dir=get_tests_root())
+    os.symlink("/other", os.path.join(source, "x"))
+
+    try:
+        for userns in [True, False]:
+            conf = base_config()
+            conf['process']['args'] = ['/init', 'cat', '/proc/self/mountinfo']
+            add_all_namespaces(conf, userns=userns)
+            conf['mounts'].append({"destination": "/other", "type": "tmpfs", "source": "tmpfs", "options": ["rw"]})
+            conf['mounts'].append({"destination": "/link", "type": "bind", "source": source, "options": ["rbind", "rro"]})
+            out, _ = run_and_get_output(conf, hide_stderr=True, callback_prepare_rootfs=prepare_rootfs)
+            flags = {}
+            for line in out.splitlines():
+                fields = line.split()
+                flags[fields[4]] = fields[5].split(",")
+            if "ro" not in flags["/dir"] or "rw" not in flags["/other"]:
+                logger.info("rro applied to the wrong mount, userns=%s: %s", userns, out)
+                return -1
+        return 0
+    finally:
+        shutil.rmtree(source, ignore_errors=True)
 
 @requires_libmount
 def test_mount_rw():
@@ -2216,6 +2257,7 @@ def test_ro_cgroup2_mount_not_written():
 all_tests = {
     "mount-ro" : test_mount_ro,
     "mount-rro" : test_mount_rro,
+    "mount-rro-no-redirect": test_mount_rro_no_redirect,
     "mount-rw" : test_mount_rw,
     "mount-relatime" : test_mount_relatime,
     "mount-strictatime" : test_mount_strictatime,

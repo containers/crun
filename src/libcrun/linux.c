@@ -3511,6 +3511,7 @@ process_single_mount (libcrun_container_t *container, const char *rootfs,
   cleanup_close int targetfd = -1;
   cleanup_close int mountfd = -1;
   bool mounted = false;
+  bool copied_symlink = false;
   bool is_sysfs_or_proc;
   uint64_t rec_clear = 0;
   uint64_t rec_set = 0;
@@ -3678,6 +3679,7 @@ process_single_mount (libcrun_container_t *container, const char *rootfs,
         return ret;
 
       mounted = true;
+      copied_symlink = true;
     }
   else if (is_sysfs_or_proc)
     {
@@ -3817,16 +3819,20 @@ process_single_mount (libcrun_container_t *container, const char *rootfs,
         return ret;
     }
 
-  if (rec_clear || rec_set)
+  /* If a symlink was created instead of a mount, there is nothing to apply the
+     recursive options to: what the symlink leads to must not be modified.  */
+  if ((rec_clear || rec_set) && ! copied_symlink)
     {
-      const bool is_dir = S_ISDIR (src_mode);
-      cleanup_close int dfd = -1;
+      /* Use the mount itself when there is a fd for it: resolving the target
+         again could lead to a different mount.  */
+      if (mountfd < 0)
+        {
+          mountfd = reopen_mount_target (container, targetfd, target, err);
+          if (UNLIKELY (mountfd < 0))
+            return crun_error_wrap (err, "open mount target `/%s`", target);
+        }
 
-      dfd = safe_openat (get_private_data (container)->rootfsfd, rootfs, target, O_RDONLY | O_PATH | O_CLOEXEC | (is_dir ? O_DIRECTORY : 0), 0, err);
-      if (UNLIKELY (dfd < 0))
-        return crun_error_wrap (err, "open mount target `/%s`", target);
-
-      ret = do_mount_setattr (true, target, dfd, rec_clear, rec_set, err);
+      ret = do_mount_setattr (true, target, mountfd, rec_clear, rec_set, err);
       if (UNLIKELY (ret < 0))
         return ret;
     }
