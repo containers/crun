@@ -4121,13 +4121,8 @@ do_finalize_notify_socket (libcrun_container_t *container, const char *rootfs, l
           /* the tree was cloned from the host mount namespace and is still in
              the peer group of its source, so make it private like the mount(2)
              fallback below does.  TARGETFD is now underneath the new mount,
-             so reopen the target.  */
-          close_and_reset (&targetfd);
-          targetfd = open_mount_target (container, container_notify_socket_path_dir, err);
-          if (UNLIKELY (targetfd < 0))
-            return targetfd;
-
-          ret = do_mount (container, NULL, targetfd, container_notify_socket_path_dir, NULL,
+             so use the fd of the mount itself.  */
+          ret = do_mount (container, NULL, notify_socket_tree_fd, container_notify_socket_path_dir, NULL,
                           MS_REC | MS_PRIVATE, NULL, LABEL_NONE, err);
           if (UNLIKELY (ret < 0))
             return ret;

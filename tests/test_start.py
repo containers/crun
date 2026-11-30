@@ -281,6 +281,31 @@ def test_sd_notify_file():
         return -1
     return 0
 
+def test_sd_notify_symlink():
+    """Verify the notify socket mount is not looked up again by name after it is attached."""
+    if 'SYSTEMD' not in get_crun_feature_string():
+        return (77, "systemd support not compiled in")
+
+    def prepare_rootfs(rootfs):
+        os.makedirs(os.path.join(rootfs, "dir"))
+        os.symlink(".", os.path.join(rootfs, "dir", "x"))
+        os.symlink("dir/x", os.path.join(rootfs, "link"))
+
+    conf = base_config()
+    conf['process']['args'] = ['/init', 'ls', '/dir']
+    add_all_namespaces(conf)
+    env = dict(os.environ)
+    env["NOTIFY_SOCKET"] = "/link"
+    try:
+        out, _ = run_and_get_output(conf, hide_stderr=True, env=env, command='run', callback_prepare_rootfs=prepare_rootfs)
+    except Exception as e:
+        logger.info("container with a symlinked notify socket failed: %s", e)
+        return -1
+    if "notify" not in str(out):
+        logger.info("notify socket not found: %s", out)
+        return -1
+    return 0
+
 def test_sd_notify_env():
     if 'SYSTEMD' not in get_crun_feature_string():
         return (77, "systemd support not compiled in")
@@ -687,6 +712,7 @@ all_tests = {
     "run-twice" : test_run_twice,
     "sd-notify" : test_sd_notify,
     "sd-notify-file" : test_sd_notify_file,
+    "sd-notify-symlink": test_sd_notify_symlink,
     "sd-notify-env" : test_sd_notify_env,
     "sd-notify-proxy": test_sd_notify_proxy,
     "listen_pid_env": test_listen_pid_env,
