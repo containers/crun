@@ -140,6 +140,36 @@ def test_scheduler_idle():
         return -1
 
 
+def test_scheduler_ext():
+    """Test SCHED_EXT (sched_ext) scheduler policy."""
+    if not os.path.exists("/sys/kernel/sched_ext"):
+        return (77, "SCHED_EXT not supported by the kernel")
+
+    conf = base_config()
+    add_all_namespaces(conf)
+
+    conf['process']['scheduler'] = {
+        'policy': 'SCHED_EXT'
+    }
+
+    conf['process']['args'] = ['/init', 'cat', '/proc/self/sched']
+
+    try:
+        out, _ = run_and_get_output(conf, hide_stderr=True)
+        for line in out.split("\n"):
+            fields = line.split(":")
+            if len(fields) == 2 and fields[0].strip() == "policy":
+                if fields[1].strip() == "7":
+                    return 0
+                logger.info("unexpected policy: %s", fields[1].strip())
+                return -1
+        return (77, "policy not reported in /proc/self/sched")
+
+    except Exception as e:
+        logger.info("test failed: %s", e)
+        return -1
+
+
 def test_scheduler_other():
     """Test SCHED_OTHER (default) scheduler policy."""
     conf = base_config()
@@ -539,6 +569,7 @@ all_tests = {
     "scheduler-rr": test_scheduler_rr,
     "scheduler-batch": test_scheduler_batch,
     "scheduler-idle": test_scheduler_idle,
+    "scheduler-ext": test_scheduler_ext,
     "scheduler-other": test_scheduler_other,
     "scheduler-nice-value": test_scheduler_nice_value,
     "scheduler-deadline": test_scheduler_deadline,
