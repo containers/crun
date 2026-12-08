@@ -644,6 +644,8 @@ def test_systemd_cgroups_path_def_slice():
         return (77, "systemd support not compiled in")
     if not running_on_systemd():
         return (77, "not running on systemd")
+    if is_rootless() and not is_cgroup_v2_unified():
+        return (77, "rootless with systemd requires cgroup v2")
 
     conf = base_config()
     add_all_namespaces(conf)
