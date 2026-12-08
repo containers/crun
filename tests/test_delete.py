@@ -32,8 +32,10 @@ def test_simple_delete():
         return -1
 
     state = None
+    frozen = False
     freezerCreated = False
     cleanup_result = 0
+    freezer = "/sys/fs/cgroup/freezer/frozen/"
 
     try:
         state = json.loads(run_crun_command(["state", container_id]))
@@ -43,34 +45,48 @@ def test_simple_delete():
             return -1
     finally:
         if state is not None:
-            if not os.path.exists("/sys/fs/cgroup/cgroup.controllers") and os.access('/sys/fs/cgroup/freezer/', os.W_OK):
-                # cgroupv1 freezer can easily simulate stuck or breaking `crun delete -f <cid>`
-                # this should be only done on cgroupv1 systems
-                if not os.path.exists("/sys/fs/cgroup/freezer/frozen/"):
+            # On cgroup v1, a container process frozen from another freezer
+            # cgroup is an easy way to have a container that cannot be
+            # killed.  Not with the systemd cgroup manager, though, as
+            # systemd waits for the scope to stop until it times out.
+            if (not os.path.exists("/sys/fs/cgroup/cgroup.controllers")
+                    and os.access('/sys/fs/cgroup/freezer/', os.W_OK)
+                    and get_cgroup_manager() != 'systemd'):
+                if not os.path.exists(freezer):
                     freezerCreated = True
-                    os.makedirs("/sys/fs/cgroup/freezer/frozen/")
-                with open('/sys/fs/cgroup/freezer/frozen/tasks', 'w') as f:
+                    os.makedirs(freezer)
+                with open(freezer + 'tasks', 'w') as f:
                     f.write(str(state['pid']))
-                with open('/sys/fs/cgroup/freezer/frozen/freezer.state', 'w') as f:
+                with open(freezer + 'freezer.state', 'w') as f:
                     f.write('FROZEN')
+                frozen = True
             try:
                 output = run_crun_command_raw(["delete", "-f", container_id])
             except subprocess.CalledProcessError as exc:
-                logger.error("Status : FAIL %s %s", exc.returncode, exc.output)
-                cleanup_result = -1
+                # The cgroup of a container that cannot be killed cannot be
+                # removed, and the delete is expected to say so and fail,
+                # so that it can be retried.
+                if not (frozen and b'Device or resource busy' in exc.output):
+                    logger.error("Status : FAIL %s %s", exc.returncode, exc.output)
+                    cleanup_result = -1
             else:
-                # this is expected for cgroup v1 so ignore
-                # also ignore profiling messages from coverage builds
-                if not output or b'Device or resource busy' in output or b'profiling:' in output:
-                    # if output is empty or expected error or profiling output, pass
-                    pass
-                else:
-                    # anything else is error
-                    logger.error(output)
+                # ignore profiling messages from coverage builds
+                if frozen or (output and b'profiling:' not in output):
+                    logger.error("unexpected delete output: %s", output)
+                    cleanup_result = -1
+
+            if frozen:
+                with open(freezer + 'freezer.state', 'w') as f:
+                    f.write('THAWED')
+                # Once thawed, the container can be killed and deleted.
+                try:
+                    run_crun_command_raw(["delete", "-f", container_id])
+                except subprocess.CalledProcessError as exc:
+                    logger.error("delete after thaw: FAIL %s %s", exc.returncode, exc.output)
                     cleanup_result = -1
 
             if freezerCreated:
-                os.rmdir("/sys/fs/cgroup/freezer/frozen/")
+                os.rmdir(freezer)
 
     return cleanup_result
 
