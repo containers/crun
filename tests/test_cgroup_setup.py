@@ -1188,6 +1188,8 @@ def test_cgroup_v1_subsystems():
     """Test cgroup v1 subsystem entry if available."""
     if is_cgroup_v2_unified():
         return (77, "requires cgroup v1 or hybrid mode")
+    if is_rootless():
+        return (77, "setting cgroup v1 resources requires root")
 
     conf = base_config()
     add_all_namespaces(conf, cgroupns=True)
