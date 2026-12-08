@@ -276,6 +276,9 @@ def test_net_devices():
         logger.info("ip command not found")
         return (77, "ip command not found")
 
+    if not hasattr(os, 'unshare'):
+        return (77, "requires os.unshare (Python 3.12)")
+
     current_netns = os.open("/proc/self/ns/net", os.O_RDONLY)
     try:
         os.unshare(os.CLONE_NEWNET)
