@@ -49,7 +49,8 @@ def full_config():
         'poststop': [{'path': '/bin/true', 'args': ['true', 'y'], 'env': ['B=2']}],
     }
     conf['linux']['sysctl'] = {'net.ipv4.ip_forward': '0'}
-    conf['linux']['resources'] = {'unified': {'memory.high': 'max'}}
+    if is_cgroup_v2_unified():
+        conf['linux']['resources'] = {'unified': {'memory.high': 'max'}}
     conf['linux']['seccomp'] = {
         'defaultAction': 'SCMP_ACT_ALLOW',
         'architectures': ['SCMP_ARCH_X86_64'],
