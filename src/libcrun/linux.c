@@ -2277,6 +2277,16 @@ do_mount_cgroup_v1 (libcrun_container_t *container, const char *source, int targ
   if (UNLIKELY (ret < 0))
     return ret;
 
+  if (mountflags & MS_RDONLY)
+    {
+      cleanup_close int fd = -1;
+
+      ret = schedule_or_do_remount (container, &fd, targetfd, target, false, mountflags, NULL,
+                                    MOUNT_NO_DEFERRED_REMOUNT, err);
+      if (UNLIKELY (ret < 0))
+        return ret;
+    }
+
   return 0;
 }
 
