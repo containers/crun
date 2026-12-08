@@ -791,6 +791,8 @@ def test_cgroup_cpu_realtime():
         return (77, "cpu cgroup requires root")
     if is_cgroup_v2_unified():
         return (77, "realtime not supported on cgroup v2")
+    if not os.path.exists("/sys/fs/cgroup/cpu/cpu.rt_runtime_us"):
+        return (77, "kernel built without CONFIG_RT_GROUP_SCHED")
 
     conf = base_config()
     add_all_namespaces(conf, cgroupns=True)
