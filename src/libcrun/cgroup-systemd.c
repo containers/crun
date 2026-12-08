@@ -2267,6 +2267,10 @@ libcrun_cgroup_enter_systemd (struct libcrun_cgroup_args *args,
   if (UNLIKELY (ret < 0))
     goto fail;
 
+  /* A rootless container on cgroup v1 has no cgroup path.  */
+  if (path == NULL)
+    goto done;
+
   /* Remove the suffix that was added by systemd_finalize.  */
   if (is_empty_string (suffix))
     scope_path = xstrdup (path);
@@ -2307,6 +2311,7 @@ libcrun_cgroup_enter_systemd (struct libcrun_cgroup_args *args,
         goto fail;
     }
 
+done:
   out->path = path;
   path = NULL;
 
