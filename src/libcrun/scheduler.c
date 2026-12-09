@@ -28,6 +28,9 @@
 #include <inttypes.h>
 #include <ocispec/runtime_spec_schema_config_schema.h>
 
+#ifndef SCHED_EXT
+#  define SCHED_EXT 7
+#endif
 #ifndef SCHED_FLAG_RESET_ON_FORK
 #  define SCHED_FLAG_RESET_ON_FORK 0x01
 #endif
@@ -166,6 +169,7 @@ libcrun_set_scheduler (pid_t pid, runtime_spec_schema_config_schema_process *pro
     { "SCHED_FIFO", SCHED_FIFO },
     { "SCHED_RR", SCHED_RR },
     { "SCHED_DEADLINE", SCHED_DEADLINE },
+    { "SCHED_EXT", SCHED_EXT },
     { NULL, 0 },
   };
 
