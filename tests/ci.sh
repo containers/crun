@@ -193,6 +193,31 @@ check-systemd)
     group "tests as rootless, systemd cgroup manager" \
         ./tests/run_rootless_systemd.sh
     ;;
+check-cgroup-v1)
+    # Run the test suite on a cgroup v1 host, with both cgroup managers
+    # as root, and rootless.  This runs inside a VM, see the cgroup-v1
+    # job in .github/workflows/test.yaml.
+    if [ "$(stat -f -c %T /sys/fs/cgroup)" != tmpfs ]; then
+        echo "not a cgroup v1 host" >&2
+        exit 1
+    fi
+
+    group configure ./configure --enable-werror --disable-dl
+    # Without tests/init only the unit tests are run, and they pass.
+    if ! grep -qx "BUILD_STATIC_TESTS_TRUE=''" config.log; then
+        echo "tests/init cannot be built, is glibc-static installed?" >&2
+        exit 1
+    fi
+    group build make -j "$(nproc)"
+
+    group "tests as root, cgroup v1" \
+        sudo make check || dump_log
+    group "tests as root, cgroup v1, systemd cgroup manager" \
+        sudo make check-systemd || dump_log
+    # With no cgroup delegation on cgroup v1, containers run without a cgroup.
+    group "tests as rootless, cgroup v1" \
+        make check || dump_log
+    ;;
 podman | centos10-build)
     sudo mkdir -p /var/lib/containers /var/tmp
     run_container "${privileged[@]}" \

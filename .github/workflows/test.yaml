@@ -192,6 +192,54 @@ jobs:
       - name: run test
         run: ./tests/ci.sh runc-integration${{ matrix.rootless }}
 
+  cgroup-v1:
+    runs-on: ubuntu-24.04
+    name: cgroup v1 (almalinux-9)
+    timeout-minutes: 30
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: lima-vm/lima-actions/setup@55627e31b78637bf254a8b2a14da8ea7d12564e5 # v1.1.0
+
+      - name: start VM
+        # --plain disables file sharing, port forwarding, built-in
+        # containerd etc., none of which is needed, for a faster start up.
+        run: limactl start --plain --name=default template:almalinux-9
+
+      - name: switch to cgroup v1
+        run: |
+          lima sudo grubby --update-kernel=ALL \
+            --args="systemd.unified_cgroup_hierarchy=0 systemd.legacy_systemd_cgroup_controller=1"
+          limactl stop default
+          limactl start default
+          test "$(lima stat -f -c %T /sys/fs/cgroup)" = tmpfs
+
+      - name: install dependencies
+        run: |
+          lima sudo dnf -y config-manager --set-enabled crb
+          lima sudo dnf -y -q install autoconf automake gcc git glibc-static json-c-devel libcap-devel libseccomp-devel libtool make pkgconf-pkg-config python3 python3-libmount systemd-devel
+
+      - name: show guest info
+        run: |
+          lima uname -a
+          lima cat /etc/os-release
+          lima systemctl --version
+          lima sestatus
+
+      - name: copy sources
+        # Not to the home directory, which other users cannot access,
+        # and the tests using user namespaces need that.
+        run: limactl cp -r . default:/var/tmp/crun
+
+      - name: run autogen.sh
+        run: lima sh -c 'cd /var/tmp/crun && ./autogen.sh'
+
+      - name: run test
+        run: lima sh -c 'cd /var/tmp/crun && ./tests/ci.sh check-cgroup-v1'
+
   shellcheck:
     runs-on: ubuntu-latest
     steps:
@@ -273,6 +321,7 @@ jobs:
       - Test
       - keyring
       - runc-integration
+      - cgroup-v1
       - shellcheck
       - lint
       - zizmor

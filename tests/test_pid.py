@@ -71,6 +71,8 @@ def test_pid_ppid_is_zero():
 def join_pid_namespace(userns=False, hooks=False):
     if is_rootless():
         return (77, "requires root privileges")
+    if userns and not hasattr(os, 'unshare'):
+        return (77, "requires os.unshare (Python 3.12)")
     conf = base_config()
     conf['process']['args'] = ['/init', 'pause']
     add_all_namespaces(conf)
