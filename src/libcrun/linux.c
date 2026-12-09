@@ -1330,6 +1330,25 @@ is_empty_ro_tmpfs (int fd)
   return sfs.f_type == TMPFS_MAGIC && (sfs.f_flags & ST_RDONLY) && sfs.f_files == 1;
 }
 
+/* Mount a tmpfs that can hold nothing but its root.  */
+static int
+mount_empty_tmpfs (libcrun_container_t *container, int targetfd, const char *target, unsigned long mountflags,
+                   int extra_flags, libcrun_error_t *err)
+{
+  int ret;
+
+  ret = do_mount (container, "tmpfs", targetfd, target, "tmpfs", mountflags, "nr_blocks=1,nr_inodes=1",
+                  extra_flags, err);
+  if (LIKELY (ret == 0) || crun_error_get_errno (err) != EINVAL)
+    return ret;
+
+  /* The Ubuntu 20.04 (Focal) 5.4 kernel carries a patch to mm/shmem.c
+     that rejects nr_inodes < 2.  */
+  crun_error_release (err);
+  return do_mount (container, "tmpfs", targetfd, target, "tmpfs", mountflags, "nr_blocks=1,nr_inodes=2",
+                   extra_flags, err);
+}
+
 static int
 mount_masked_dir (libcrun_container_t *container, int pathfd, const char *rel_path, libcrun_error_t *err)
 {
@@ -1397,8 +1416,7 @@ mount_masked_dir (libcrun_container_t *container, int pathfd, const char *rel_pa
 
 fallback_to_tmpfs:
   libcrun_debug ("using tmpfs fallback for %s", rel_path);
-  ret = do_mount (container, "tmpfs", pathfd, rel_path, "tmpfs", MS_RDONLY, "nr_blocks=1,nr_inodes=1",
-                  LABEL_MOUNT | MOUNT_NO_DEFERRED_REMOUNT, err);
+  ret = mount_empty_tmpfs (container, pathfd, rel_path, MS_RDONLY, LABEL_MOUNT | MOUNT_NO_DEFERRED_REMOUNT, err);
   if (UNLIKELY (ret < 0))
     return ret;
 
@@ -2080,7 +2098,7 @@ do_mount_cgroup_v2 (libcrun_container_t *container, int targetfd, const char *ta
               /* If we got EBUSY it means the cgroup file system is already mounted at the targetfd and we
                  cannot stack another one on top of it.  Attempt mounting a tmpfs below the cgroup mount.  */
 
-              ret = do_mount (container, "tmpfs", targetfd, target, "tmpfs", MS_PRIVATE, "nr_blocks=1,nr_inodes=1", LABEL_NONE, err);
+              ret = mount_empty_tmpfs (container, targetfd, target, MS_PRIVATE, LABEL_NONE, err);
               if (LIKELY (ret == 0))
                 {
                   ret = do_mount (container, "cgroup2", targetfd, target, "cgroup2", mountflags, data,
