@@ -379,7 +379,6 @@ enter_cgroup_v1 (pid_t pid, const char *path, bool create_if_missing, libcrun_er
       if (ret == 0)
         continue;
 
-      entered_any = true;
       ret = enter_cgroup_v1_subsystem (pid, subsystem, path, create_if_missing, err);
       if (UNLIKELY (ret < 0))
         {
@@ -391,6 +390,7 @@ enter_cgroup_v1 (pid_t pid, const char *path, bool create_if_missing, libcrun_er
             }
           return ret;
         }
+      entered_any = true;
     }
 
   if (entered_any)
