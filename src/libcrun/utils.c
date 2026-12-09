@@ -2005,7 +2005,7 @@ run_process_with_stdin_timeout_envp (char *path, char **args, const char *cwd, i
 
   close_and_reset (&pipe_w);
 
-  if (timeout)
+  if (timeout > 0)
     {
       time_t start = time (NULL);
       time_t now;
