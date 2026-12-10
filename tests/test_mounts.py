@@ -96,7 +96,11 @@ def test_mount_fifo():
 
     os.mkfifo(source_file)
 
-    for options in ([], ["ro"], ["rro"]):
+    all_options = [[], ["ro"]]
+    # rro needs mount_setattr(2), not available before Linux 5.12.
+    if is_mount_setattr_available():
+        all_options.append(["rro"])
+    for options in all_options:
         mount_opt = {"destination": "/fifo", "type": "bind", "source": source_file, "options": options + ["bind"]}
         conf['mounts'].append(mount_opt)
         out, _ = run_and_get_output(conf, hide_stderr=True)
@@ -116,7 +120,11 @@ def test_mount_unix_socket():
     server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
     server.bind(source_file)
 
-    for options in ([], ["ro"], ["rro"]):
+    all_options = [[], ["ro"]]
+    # rro needs mount_setattr(2), not available before Linux 5.12.
+    if is_mount_setattr_available():
+        all_options.append(["rro"])
+    for options in all_options:
         mount_opt = {"destination": "/unix-socket", "type": "bind", "source": source_file, "options": options + ["bind"]}
         conf['mounts'].append(mount_opt)
         out, _ = run_and_get_output(conf, hide_stderr=True)
@@ -1287,6 +1295,8 @@ def test_bind_mount_flags():
 def test_idmapped_mounts_without_userns():
     if is_rootless():
         return (77, "requires root privileges")
+    if not is_mount_setattr_available():
+        return (77, "requires mount_setattr")
     source_dir = os.path.join(get_tests_root(), "test-idmapped-mounts-no-userns")
     try:
         os.makedirs(source_dir)
