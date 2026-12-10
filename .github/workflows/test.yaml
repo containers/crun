@@ -240,6 +240,50 @@ jobs:
       - name: run test
         run: lima sh -c 'cd /var/tmp/crun && ./tests/ci.sh check-cgroup-v1'
 
+  old-kernel:
+    runs-on: ubuntu-24.04
+    name: old kernel (${{ matrix.template }})
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux 5.4 with cgroup v1, and Linux 5.10 with cgroup v2,
+        # both without mount_setattr(2) and other recent features.
+        template: [ubuntu-20.04, debian-11]
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: lima-vm/lima-actions/setup@55627e31b78637bf254a8b2a14da8ea7d12564e5 # v1.1.0
+
+      - name: start VM
+        env:
+          TEMPLATE: ${{ matrix.template }}
+        run: limactl start --plain --name=default "template:$TEMPLATE"
+
+      - name: copy sources
+        # Not to the home directory, which other users cannot access,
+        # and the tests using user namespaces need that.
+        run: limactl cp -r . default:/var/tmp/crun
+
+      - name: install dependencies
+        run: lima sh -c 'cd /var/tmp/crun && ./tests/ci.sh old-kernel-deps'
+
+      - name: show guest info
+        run: |
+          lima uname -a
+          lima cat /etc/os-release
+          lima systemctl --version
+          lima stat -f -c %T /sys/fs/cgroup
+
+      - name: run autogen.sh
+        run: lima sh -c 'cd /var/tmp/crun && ./autogen.sh'
+
+      - name: run test
+        run: lima sh -c 'cd /var/tmp/crun && ./tests/ci.sh check-old-kernel'
+
   shellcheck:
     runs-on: ubuntu-latest
     steps:
@@ -322,6 +366,7 @@ jobs:
       - keyring
       - runc-integration
       - cgroup-v1
+      - old-kernel
       - shellcheck
       - lint
       - zizmor
