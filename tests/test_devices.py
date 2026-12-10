@@ -641,6 +641,87 @@ def test_dev_symlink_does_not_populate_outside_rootfs():
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
+def test_dev_symlink_to_bind_mount():
+    if is_rootless():
+        return (77, "requires root privileges")
+
+    workdir = os.path.join(get_tests_root(), "dev-symlink-bind")
+    bundle = os.path.join(workdir, "bundle")
+    rootfs = os.path.join(bundle, "rootfs")
+    volume = os.path.join(workdir, "volume")
+    runtime_root = os.path.join(workdir, "run")
+    shutil.rmtree(workdir, ignore_errors=True)
+    try:
+        os.makedirs(os.path.join(rootfs, "mnt"))
+        os.makedirs(volume)
+        os.makedirs(runtime_root)
+        ptmx_marker = os.path.join(volume, "ptmx")
+        with open(ptmx_marker, "w") as f:
+            f.write("volume marker\n")
+
+        os.symlink("/mnt", os.path.join(rootfs, "dev"))
+        shutil.copy2(get_init_path(), os.path.join(rootfs, "init"))
+        os.chmod(os.path.join(rootfs, "init"), 0o755)
+
+        conf = {
+            "ociVersion": "1.0.2",
+            "process": {
+                "terminal": False,
+                "user": {"uid": 0, "gid": 0},
+                "args": ["/init", "true"],
+                "env": ["PATH=/bin"],
+                "cwd": "/",
+            },
+            "root": {
+                "path": "rootfs",
+            },
+            "mounts": [
+                {"destination": "/proc", "type": "proc", "source": "proc"},
+                {"destination": "/dev", "type": "tmpfs", "source": "tmpfs",
+                 "options": ["nosuid", "strictatime", "mode=755", "size=65536k"]},
+                {"destination": "/dev/pts", "type": "devpts", "source": "devpts",
+                 "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620"]},
+                {"destination": "/mnt", "type": "bind", "source": volume,
+                 "options": ["rbind", "rw"]},
+            ],
+            "linux": {
+                "namespaces": [
+                    {"type": "mount"},
+                    {"type": "pid"},
+                    {"type": "ipc"},
+                    {"type": "uts"},
+                ],
+            },
+        }
+        with open(os.path.join(bundle, "config.json"), "w") as f:
+            f.write(json.dumps(conf))
+
+        container_id = "test-dev-symlink-bind"
+        crun = get_crun_path()
+
+        subprocess.run([crun, "--root", runtime_root, "run", "-b", bundle, container_id],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run([crun, "--root", runtime_root, "delete", "-f", container_id],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        volume_entries = sorted(os.listdir(volume))
+        if volume_entries != ["ptmx"]:
+            logger.info("bind mount reached through rootfs /dev symlink was populated: %s", volume_entries)
+            return -1
+
+        if os.path.islink(ptmx_marker):
+            logger.info("bind mount reached through rootfs /dev symlink: ptmx was replaced with a symlink")
+            return -1
+
+        with open(ptmx_marker) as f:
+            if f.read() != "volume marker\n":
+                logger.info("bind mount reached through rootfs /dev symlink: ptmx content changed")
+                return -1
+
+        return 0
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
 def test_allow_device_read_only():
     if is_rootless():
         return (77, "requires root privileges")
@@ -755,6 +836,7 @@ all_tests = {
     "dev-null-symlink-not-reopened": test_dev_null_symlink_not_reopened,
     "dev-console-symlink-does-not-escape-rootfs": test_dev_console_symlink_does_not_escape_rootfs,
     "dev-symlink-does-not-populate-outside-rootfs": test_dev_symlink_does_not_populate_outside_rootfs,
+    "dev-symlink-to-bind-mount": test_dev_symlink_to_bind_mount,
     "userns-precreated-devices-flags": test_userns_precreated_devices_flags,
     "allow-device-read-only": test_allow_device_read_only,
     "deny-device-write": test_deny_device_write,

@@ -2832,7 +2832,7 @@ create_missing_devs (libcrun_container_t *container, bool binds, libcrun_error_t
   if (! def || ! def->linux)
     return 0;
 
-  devfd = safe_openat (get_private_data (container)->rootfsfd, rootfs, "dev", O_CLOEXEC | O_PATH | O_DIRECTORY, 0, err);
+  devfd = safe_openat (get_private_data (container)->rootfsfd, rootfs, "dev", O_CLOEXEC | O_PATH | O_DIRECTORY | O_NOFOLLOW, 0, err);
   if (UNLIKELY (devfd < 0))
     return devfd;
 
