@@ -7357,10 +7357,10 @@ libcrun_run_linux_container (libcrun_container_t *container, container_entrypoin
   /* Check if there are still namespaces that require a fork().  */
   if (init_status.namespaces_to_unshare & (CLONE_NEWPID | CLONE_NEWTIME))
     {
-      /* If we need to make another fork(), make sure the NEWPID is always
-         created as part of that.  */
+      /* If we need to make another fork(), make sure a requested NEWPID
+         is created as part of that.  */
+      init_status.namespaces_to_unshare |= first_clone_args & CLONE_NEWPID;
       first_clone_args &= ~CLONE_NEWPID;
-      init_status.namespaces_to_unshare |= CLONE_NEWPID;
       init_status.must_fork = true;
       init_status.can_delay_pidns_fork = false;
     }
