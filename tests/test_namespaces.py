@@ -344,6 +344,34 @@ def test_time_namespace():
         return -1
 
 
+def test_time_namespace_without_pid_namespace():
+    """A time namespace must not bring a PID namespace the config did not ask for."""
+
+    if not os.path.exists('/proc/self/ns/time'):
+        return (77, "time namespace not supported")
+    if is_rootless():
+        return (77, "requires root")
+
+    conf = base_config()
+    add_all_namespaces(conf, pidns=False, time=True)
+    conf['process']['args'] = ['/init', 'readlink', '/proc/self/ns/pid']
+
+    try:
+        out, _ = run_and_get_output(conf)
+    except subprocess.CalledProcessError as e:
+        output = e.output.decode('utf-8', errors='ignore') if e.output else ''
+        if is_nested_namespace_error(output):
+            return (77, "time namespace not available")
+        logger.info("test failed: %s", e)
+        return -1
+
+    host = os.readlink('/proc/self/ns/pid')
+    if out.strip() != host:
+        logger.info("container PID namespace %s, expected the caller's %s", out.strip(), host)
+        return -1
+    return 0
+
+
 def test_setgroups_deny():
     """Test setgroups deny with user namespace."""
 
@@ -562,6 +590,7 @@ all_tests = {
     "user-namespace-mappings": test_user_namespace_mappings,
     "user-namespace-root": test_user_namespace_root_in_container,
     "time-namespace": test_time_namespace,
+    "time-namespace-without-pid-namespace": test_time_namespace_without_pid_namespace,
     "setgroups-deny": test_setgroups_deny,
     "multiple-uid-mappings": test_multiple_uid_mappings,
     "namespace-path-sharing": test_namespace_path_sharing,

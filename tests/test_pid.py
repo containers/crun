@@ -68,11 +68,13 @@ def test_pid_ppid_is_zero():
         return 0
     return -1
 
-def join_pid_namespace(userns=False, hooks=False):
+def join_pid_namespace(userns=False, hooks=False, timens=False):
     if is_rootless():
         return (77, "requires root privileges")
     if userns and not hasattr(os, 'unshare'):
         return (77, "requires os.unshare (Python 3.12)")
+    if timens and not os.path.exists('/proc/self/ns/time'):
+        return (77, "time namespace not supported")
     conf = base_config()
     conf['process']['args'] = ['/init', 'pause']
     add_all_namespaces(conf)
@@ -95,7 +97,7 @@ def join_pid_namespace(userns=False, hooks=False):
                 return (77, "cannot mount tmpfs")
 
         conf = base_config()
-        add_all_namespaces(conf, pidns=False, userns=userns)
+        add_all_namespaces(conf, pidns=False, userns=userns, time=timens)
         conf['linux']['namespaces'].append({"type" : "pid", "path" : pidns})
         if hooks:
             conf['hooks'] = {"createContainer" : [{"path" : get_init_path(), "args" : ["init", "true"]}]}
@@ -168,6 +170,9 @@ def test_pid_join_namespace_userns():
 def test_pid_join_namespace_hooks():
     return join_pid_namespace(hooks=True)
 
+def test_pid_join_namespace_timens():
+    return join_pid_namespace(timens=True)
+
 all_tests = {
     "pid" : test_pid,
     "pid-user" : test_pid_user,
@@ -177,6 +182,7 @@ all_tests = {
     "pid-join-namespace-userns" : test_pid_join_namespace_userns,
     "pid-join-namespace-hooks" : test_pid_join_namespace_hooks,
     "pid-join-namespace-hooks-pid" : test_pid_join_namespace_hooks_pid,
+    "pid-join-namespace-timens" : test_pid_join_namespace_timens,
 }
 
 if __name__ == "__main__":
