@@ -820,6 +820,8 @@ def test_add_remove_mounts():
         return (77, "requires root privileges")
     if not is_openat2_available():
         return (77, "requires openat2")
+    if not is_mount_setattr_available():
+        return (77, "requires mount_setattr")
     conf = base_config()
 
     conf['mounts'].append({"destination": "/foo", "type": "tmpfs", "source": "tmpfs", "options": ["rw"]})
@@ -889,6 +891,8 @@ def test_remove_mounts_no_symlinks():
         return (77, "requires root privileges")
     if not is_openat2_available():
         return (77, "requires openat2")
+    if not is_mount_setattr_available():
+        return (77, "requires mount_setattr")
     conf = base_config()
     add_all_namespaces(conf)
     conf['linux']['readonlyPaths'] = ["/proc/sys"]
@@ -947,6 +951,8 @@ def helper_add_mounts_nested_userns(init_arg: str, expect_failure: bool) -> int:
         return (77, "requires root privileges")
     if not is_openat2_available():
         return (77, "requires openat2")
+    if not is_mount_setattr_available():
+        return (77, "requires mount_setattr")
 
     bind_dir = os.path.join(get_tests_root(), "bind-mount")
     os.makedirs(bind_dir, exist_ok=True)
@@ -1027,6 +1033,8 @@ def test_add_mounts_container_namespaces():
         return (77, "requires root privileges")
     if not is_openat2_available():
         return (77, "requires openat2")
+    if not is_mount_setattr_available():
+        return (77, "requires mount_setattr")
 
     new_mounts = [{"destination": "/foo/tmpfs", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "nodev", "size=64k", "mode=0700"]},
                   {"destination": "/foo/proc", "type": "proc", "source": "proc", "options": ["nosuid", "nodev", "noexec"]}]

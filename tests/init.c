@@ -1105,6 +1105,16 @@ main (int argc, char **argv)
           return 1;
 #endif
         }
+      else if (strcmp (argv[2], "mount_setattr") == 0)
+        {
+          struct mount_attr_s attr = {
+            0,
+          };
+          int ret;
+
+          ret = syscall_mount_setattr (-1, "", AT_EMPTY_PATH, &attr);
+          return (ret >= 0 || errno != ENOSYS) ? 0 : 1;
+        }
       else if (strcmp (argv[2], "openat2") == 0)
         {
 #if defined __NR_openat2
