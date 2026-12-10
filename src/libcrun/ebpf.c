@@ -701,6 +701,7 @@ struct dev_rules
 struct dev_rules_builder
 {
   struct dev_rules *table;
+  size_t max;
   size_t n;
   bool wildcard;
 };
@@ -720,9 +721,9 @@ dev_rules_append_record (struct dev_rules_builder *b, const struct dev_rule *rul
   if (b->wildcard)
     return 0;
 
-  if (b->n >= CRUN_DEV_MAX_RULES)
-    return crun_make_error (err, E2BIG, "too many device rules: at most %d are supported, including the default devices",
-                            CRUN_DEV_MAX_RULES);
+  if (b->n >= b->max)
+    return crun_make_error (err, E2BIG, "too many device rules: at most %zu are supported, including the default devices",
+                            b->max);
 
   b->table->rules[b->n++] = *rule;
 
@@ -787,11 +788,11 @@ dev_rules_append (struct dev_rules_builder *b, const char *access, char type, in
 
 /* Build the table in the same order that create_dev_bpf emits the checks: the first match wins.  */
 static int
-dev_rules_build (struct dev_rules *table, runtime_spec_schema_defs_linux_device_cgroup **devs, size_t devs_len,
-                 libcrun_error_t *err)
+dev_rules_build (struct dev_rules *table, size_t max_rules, runtime_spec_schema_defs_linux_device_cgroup **devs,
+                 size_t devs_len, libcrun_error_t *err)
 {
   struct default_dev_s *default_devices = get_default_devices ();
-  struct dev_rules_builder b = { .table = table };
+  struct dev_rules_builder b = { .table = table, .max = max_rules };
   size_t n_default;
   int i, ret;
 
@@ -847,16 +848,53 @@ ebpf_map_create (union bpf_attr *attr, const char *name, libcrun_error_t *err)
 
 /* The rules are stored in a map that has a separate value for each cgroup the program is attached to.  */
 static int
-dev_create_storage_map (libcrun_error_t *err)
+dev_create_storage_map (size_t max_rules, libcrun_error_t *err)
 {
   union bpf_attr attr;
 
   memset (&attr, 0, sizeof (attr));
   attr.map_type = BPF_MAP_TYPE_CGROUP_STORAGE;
   attr.key_size = sizeof (struct bpf_cgroup_storage_key);
-  attr.value_size = sizeof (struct dev_rules);
+  attr.value_size = max_rules * sizeof (struct dev_rule);
 
   return ebpf_map_create (&attr, CRUN_DEV_MAP_NAME, err);
+}
+
+/* The number of rules the table can hold.  Before Linux 5.15, the value of a
+   cgroup storage map is at most a page, so a smaller table is used there.  */
+static size_t
+dev_max_rules ()
+{
+  static size_t max_rules;
+  libcrun_error_t tmp_err = NULL;
+  int fd;
+
+  if (max_rules)
+    return max_rules;
+
+  max_rules = CRUN_DEV_MAX_RULES;
+  fd = dev_create_storage_map (CRUN_DEV_MAX_RULES, &tmp_err);
+  if (fd >= 0)
+    close (fd);
+  else
+    {
+      if (crun_error_get_errno (&tmp_err) == E2BIG)
+        max_rules = CRUN_DEV_MAX_RULES_PAGE;
+      crun_error_release (&tmp_err);
+    }
+  return max_rules;
+}
+
+/* Whether a list of rules that does not fit in the table is left to the generated program.  That program cannot be
+   loaded with as many rules as the full table holds, so only the smaller table of the older kernels is worth it.  */
+static bool
+dev_too_many_rules_fallback (size_t max_rules, libcrun_error_t *err)
+{
+  if (max_rules >= CRUN_DEV_MAX_RULES || crun_error_get_errno (err) != E2BIG)
+    return false;
+
+  crun_error_release (err);
+  return true;
 }
 
 enum
@@ -984,7 +1022,7 @@ asm_resolve (struct asm_ctx *a)
  * fall-through path exits.  The values loaded from the map are 32 bits, so (-x) >> 63 is 1 if x != 0 and 0 otherwise.
  */
 static int
-dev_build_program (struct asm_ctx *a, int map_fd, libcrun_error_t *err)
+dev_build_program (struct asm_ctx *a, int map_fd, size_t max_rules, libcrun_error_t *err)
 {
   asm_init (a);
 
@@ -1080,7 +1118,7 @@ dev_build_program (struct asm_ctx *a, int map_fd, libcrun_error_t *err)
   asm_label (a, L_NEXT);
   asm_emit (a, BPF_ALU64_IMM (BPF_ADD, BPF_REG_1, sizeof (struct dev_rule)));
   asm_emit (a, BPF_ALU64_IMM (BPF_ADD, BPF_REG_2, 1));
-  asm_jump (a, BPF_JMP_IMM (BPF_JLT, BPF_REG_2, CRUN_DEV_MAX_RULES, 0), L_LOOP);
+  asm_jump (a, BPF_JMP_IMM (BPF_JLT, BPF_REG_2, (int32_t) max_rules, 0), L_LOOP);
 
   asm_emit (a, BPF_MOV64_IMM (BPF_REG_0, 0));
   asm_emit (a, BPF_EXIT_INSN ());
@@ -1110,10 +1148,10 @@ dev_get_obj_info (int fd, void *info, size_t info_len, libcrun_error_t *err)
   return 0;
 }
 
-/* Find the map with the rules used by PROG_FD.  Return 1 if PROG_FD is not a crun device program, or if it does not use
-   the expected map.  */
+/* Find the map with the rules used by PROG_FD, and the number of rules it holds.  Return 1 if PROG_FD is not a crun
+   device program, or if it does not use the expected map.  */
 static int
-dev_find_storage_map (int prog_fd, int *map_fd, libcrun_error_t *err)
+dev_find_storage_map (int prog_fd, int *map_fd, size_t *max_rules, libcrun_error_t *err)
 {
   struct bpf_prog_info info;
   uint32_t map_ids[16] = {};
@@ -1156,9 +1194,12 @@ dev_find_storage_map (int prog_fd, int *map_fd, libcrun_error_t *err)
         return ret;
 
       if (map_info.type == BPF_MAP_TYPE_CGROUP_STORAGE && map_info.key_size == sizeof (struct bpf_cgroup_storage_key)
-          && map_info.value_size == sizeof (struct dev_rules) && strcmp (map_info.name, CRUN_DEV_MAP_NAME) == 0)
+          && (map_info.value_size == CRUN_DEV_MAX_RULES * sizeof (struct dev_rule)
+              || map_info.value_size == CRUN_DEV_MAX_RULES_PAGE * sizeof (struct dev_rule))
+          && strcmp (map_info.name, CRUN_DEV_MAP_NAME) == 0)
         {
           *map_fd = get_and_reset (&fd);
+          *max_rules = map_info.value_size / sizeof (struct dev_rule);
           return 0;
         }
     }
@@ -1269,7 +1310,8 @@ dev_rules_count (const struct dev_rules *table)
 /* Insert the rule DEV in front of the rules of the user in TABLE, the first match wins.  The rules of the user follow
    the default devices.  An identical rule is moved instead of being added again.  */
 static int
-dev_rules_insert (struct dev_rules *table, runtime_spec_schema_defs_linux_device_cgroup *dev, libcrun_error_t *err)
+dev_rules_insert (struct dev_rules *table, size_t max_rules, runtime_spec_schema_defs_linux_device_cgroup *dev,
+                  libcrun_error_t *err)
 {
   cleanup_free struct dev_rules *built = NULL;
   cleanup_free struct dev_rules *out = NULL;
@@ -1280,7 +1322,7 @@ dev_rules_insert (struct dev_rules *table, runtime_spec_schema_defs_linux_device
 
   /* The default devices followed by DEV.  */
   built = xmalloc0 (sizeof (*built));
-  ret = dev_rules_build (built, &dev, 1, err);
+  ret = dev_rules_build (built, max_rules, &dev, 1, err);
   if (UNLIKELY (ret < 0))
     return ret;
 
@@ -1294,6 +1336,7 @@ dev_rules_insert (struct dev_rules *table, runtime_spec_schema_defs_linux_device
   out = xmalloc0 (sizeof (*out));
   memcpy (out->rules, built->rules, n_default * sizeof (struct dev_rule));
   b.table = out;
+  b.max = max_rules;
   b.n = n_default;
   b.wildcard = false;
 
@@ -1317,17 +1360,17 @@ dev_rules_insert (struct dev_rules *table, runtime_spec_schema_defs_linux_device
 
 /* Create the map for the rules in MAP_FD, that is owned by the caller, and load the program that reads them from it.  */
 static int
-dev_load_program (int *map_fd, libcrun_error_t *err)
+dev_load_program (size_t max_rules, int *map_fd, libcrun_error_t *err)
 {
   cleanup_free struct asm_ctx *a = NULL;
   int ret;
 
-  *map_fd = dev_create_storage_map (err);
+  *map_fd = dev_create_storage_map (max_rules, err);
   if (UNLIKELY (*map_fd < 0))
     return *map_fd;
 
   a = xmalloc (sizeof (*a));
-  ret = dev_build_program (a, *map_fd, err);
+  ret = dev_build_program (a, *map_fd, max_rules, err);
   if (UNLIKELY (ret < 0))
     return ret;
 
@@ -1337,7 +1380,7 @@ dev_load_program (int *map_fd, libcrun_error_t *err)
 /* Find the map with the rules of the crun device program among the programs PROGS.  Return 1 if there is no such
    program.  */
 static int
-dev_find_cgroup_map (const uint32_t *progs, size_t n_progs, int *map_fd, libcrun_error_t *err)
+dev_find_cgroup_map (const uint32_t *progs, size_t n_progs, int *map_fd, size_t *max_rules, libcrun_error_t *err)
 {
   size_t i;
   int ret;
@@ -1360,7 +1403,7 @@ dev_find_cgroup_map (const uint32_t *progs, size_t n_progs, int *map_fd, libcrun
           return crun_make_error (err, errno, "cannot open existing eBPF program");
         }
 
-      ret = dev_find_storage_map (fd, map_fd, err);
+      ret = dev_find_storage_map (fd, map_fd, max_rules, err);
       if (ret <= 0)
         return ret;
     }
@@ -1368,17 +1411,24 @@ dev_find_cgroup_map (const uint32_t *progs, size_t n_progs, int *map_fd, libcrun
   return 1;
 }
 
-/* Replace the rules of the crun device program, among the programs PROGS attached to CGROUP_FD.  Return 1 if there is no
-   such program.  */
+/* Replace the rules of the crun device program, among the programs PROGS attached to CGROUP_FD, with those of DEVS.
+   Return 1 if there is no such program.  */
 static int
-dev_update_cgroup (const struct dev_rules *table, int cgroup_fd, const uint32_t *progs, size_t n_progs,
-                   libcrun_error_t *err)
+dev_update_cgroup (runtime_spec_schema_defs_linux_device_cgroup **devs, size_t devs_len, int cgroup_fd,
+                   const uint32_t *progs, size_t n_progs, libcrun_error_t *err)
 {
+  cleanup_free struct dev_rules *table = NULL;
   cleanup_close int map_fd = -1;
+  size_t max_rules = 0;
   int ret;
 
-  ret = dev_find_cgroup_map (progs, n_progs, &map_fd, err);
+  ret = dev_find_cgroup_map (progs, n_progs, &map_fd, &max_rules, err);
   if (ret != 0)
+    return ret;
+
+  table = xmalloc0 (sizeof (*table));
+  ret = dev_rules_build (table, max_rules, devs, devs_len, err);
+  if (UNLIKELY (ret < 0))
     return ret;
 
   return dev_write_table (map_fd, cgroup_fd, table, err);
@@ -1403,7 +1453,7 @@ dev_program_hash (const struct asm_ctx *a)
 /* Get the program shared by all the containers, and load and pin it if it is not there yet.  Return 1 if the kernel
    does not support the program.  */
 static int
-dev_get_shared_program (int *prog_fd_out, int *map_fd_out, char **path_out, libcrun_error_t *err)
+dev_get_shared_program (size_t max_rules, int *prog_fd_out, int *map_fd_out, char **path_out, libcrun_error_t *err)
 {
   cleanup_free struct asm_ctx *a = NULL;
   libcrun_error_t tmp_err = NULL;
@@ -1415,7 +1465,7 @@ dev_get_shared_program (int *prog_fd_out, int *map_fd_out, char **path_out, libc
 
   /* The map is not part of the instructions that are hashed.  */
   a = xmalloc (sizeof (*a));
-  ret = dev_build_program (a, 0, err);
+  ret = dev_build_program (a, 0, max_rules, err);
   if (UNLIKELY (ret < 0))
     return ret;
 
@@ -1433,7 +1483,7 @@ dev_get_shared_program (int *prog_fd_out, int *map_fd_out, char **path_out, libc
 
   if (prog_fd < 0)
     {
-      prog_fd = dev_load_program (&map_fd, &tmp_err);
+      prog_fd = dev_load_program (max_rules, &map_fd, &tmp_err);
       if (prog_fd < 0)
         {
           crun_error_release (&tmp_err);
@@ -1461,11 +1511,13 @@ dev_get_shared_program (int *prog_fd_out, int *map_fd_out, char **path_out, libc
 
   if (map_fd < 0)
     {
+      size_t found_max_rules = 0;
+
       /* The file was not created by this process, check that it is the expected program.  */
-      ret = dev_find_storage_map (prog_fd, &map_fd, err);
+      ret = dev_find_storage_map (prog_fd, &map_fd, &found_max_rules, err);
       if (UNLIKELY (ret < 0))
         return ret;
-      if (ret > 0)
+      if (ret > 0 || found_max_rules != max_rules)
         return crun_make_error (err, 0, "the eBPF object `%s` is not the crun device filter", path);
     }
 
@@ -1494,13 +1546,14 @@ libcrun_ebpf_devices_set (runtime_spec_schema_defs_linux_device_cgroup **devs, s
   libcrun_error_t tmp_err = NULL;
   cleanup_close int map_fd = -1;
   cleanup_close int prog_fd = -1;
+  size_t max_rules = dev_max_rules ();
   size_t n_progs = 0;
   int ret;
 
   table = xmalloc0 (sizeof (*table));
-  ret = dev_rules_build (table, devs, devs_len, err);
+  ret = dev_rules_build (table, max_rules, devs, devs_len, err);
   if (UNLIKELY (ret < 0))
-    return ret;
+    return dev_too_many_rules_fallback (max_rules, err) ? 1 : ret;
 
   /* If the programs cannot be read, the caller decides whether the filter is needed.  */
   ret = read_all_progs (cgroup_fd, &progs, &n_progs, &tmp_err);
@@ -1510,7 +1563,9 @@ libcrun_ebpf_devices_set (runtime_spec_schema_defs_linux_device_cgroup **devs, s
       return 1;
     }
 
-  ret = dev_update_cgroup (table, cgroup_fd, progs, n_progs, err);
+  ret = dev_update_cgroup (devs, devs_len, cgroup_fd, progs, n_progs, err);
+  if (ret < 0 && dev_too_many_rules_fallback (max_rules, err))
+    return 1;
   if (ret <= 0)
     return ret;
 
@@ -1520,14 +1575,14 @@ libcrun_ebpf_devices_set (runtime_spec_schema_defs_linux_device_cgroup **devs, s
     return 1;
 
   /* The kernel may not support the program, let the caller use the fallback.  */
-  ret = dev_get_shared_program (&prog_fd, &map_fd, NULL, &tmp_err);
+  ret = dev_get_shared_program (max_rules, &prog_fd, &map_fd, NULL, &tmp_err);
   if (ret > 0)
     return 1;
   if (UNLIKELY (ret < 0))
     {
       /* The program cannot be pinned, e.g. bpffs is not mounted, load it for this cgroup.  */
       crun_error_release (&tmp_err);
-      prog_fd = dev_load_program (&map_fd, &tmp_err);
+      prog_fd = dev_load_program (max_rules, &map_fd, &tmp_err);
       if (prog_fd < 0)
         {
           crun_error_release (&tmp_err);
@@ -1572,21 +1627,15 @@ libcrun_ebpf_devices_update (runtime_spec_schema_defs_linux_device_cgroup **devs
   (void) err;
   return 1;
 #else
-  cleanup_free struct dev_rules *table = NULL;
   cleanup_free uint32_t *progs = NULL;
   size_t n_progs = 0;
   int ret;
-
-  table = xmalloc0 (sizeof (*table));
-  ret = dev_rules_build (table, devs, devs_len, err);
-  if (UNLIKELY (ret < 0))
-    return ret;
 
   ret = read_all_progs (cgroup_fd, &progs, &n_progs, err);
   if (UNLIKELY (ret < 0))
     return ret;
 
-  return dev_update_cgroup (table, cgroup_fd, progs, n_progs, err);
+  return dev_update_cgroup (devs, devs_len, cgroup_fd, progs, n_progs, err);
 #endif
 }
 
@@ -1605,14 +1654,14 @@ libcrun_ebpf_devices_add (runtime_spec_schema_defs_linux_device_cgroup **devs, s
   cleanup_free struct dev_rules *table = NULL;
   cleanup_free uint32_t *progs = NULL;
   cleanup_close int map_fd = -1;
-  size_t i, n_progs = 0;
+  size_t i, n_progs = 0, max_rules = 0;
   int ret;
 
   ret = read_all_progs (cgroup_fd, &progs, &n_progs, err);
   if (UNLIKELY (ret < 0))
     return ret;
 
-  ret = dev_find_cgroup_map (progs, n_progs, &map_fd, err);
+  ret = dev_find_cgroup_map (progs, n_progs, &map_fd, &max_rules, err);
   if (ret != 0)
     return ret;
 
@@ -1626,7 +1675,7 @@ libcrun_ebpf_devices_add (runtime_spec_schema_defs_linux_device_cgroup **devs, s
 
   for (i = 0; i < devs_len; i++)
     {
-      ret = dev_rules_insert (table, devs[i], err);
+      ret = dev_rules_insert (table, max_rules, devs[i], err);
       if (UNLIKELY (ret < 0))
         return ret;
     }
@@ -1652,14 +1701,25 @@ libcrun_ebpf_devices_pin (runtime_spec_schema_defs_linux_device_cgroup **devs, s
   cleanup_free struct dev_rules *table = NULL;
   cleanup_close int map_fd = -1;
   cleanup_close int prog_fd = -1;
+  size_t max_rules = dev_max_rules ();
   int ret;
 
-  /* The rules are set later on the cgroup, but a list that does not fit is an error.  */
+  /* The rules are set later on the cgroup, but check now that they fit in the table.  */
   table = xmalloc0 (sizeof (*table));
-  ret = dev_rules_build (table, devs, devs_len, err);
+  ret = dev_rules_build (table, max_rules, devs, devs_len, err);
   if (UNLIKELY (ret < 0))
-    return ret;
+    return dev_too_many_rules_fallback (max_rules, err) ? 1 : ret;
 
-  return dev_get_shared_program (&prog_fd, &map_fd, path_out, err);
+  return dev_get_shared_program (max_rules, &prog_fd, &map_fd, path_out, err);
+#endif
+}
+
+size_t
+libcrun_ebpf_devices_max_rules ()
+{
+#ifndef HAVE_EBPF
+  return CRUN_DEV_MAX_RULES;
+#else
+  return dev_max_rules ();
 #endif
 }
