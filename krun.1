@@ -305,6 +305,13 @@ Enable virtio-gpu with the specified virgl flags. Requires
 must also be available.
 
 .TP
+\fBkrun.gpu_shm_mib\fP=\fINUM\fP
+Size in MiB of the host memory window that virtio-gpu maps GPU
+buffers into. Every host-visible buffer the guest maps must fit in
+it. Requires \fBkrun.gpu_flags\fP\&. If not set, libkrun's default of
+8192 MiB applies.
+
+.TP
 \fBkrun.use_passt\fP=\fINUM\fP
 When set to a value greater than 0, enable passt-based networking
 in the microVM. Note that passt runs inside the container's confinement,
