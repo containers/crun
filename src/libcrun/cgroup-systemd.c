@@ -1572,10 +1572,28 @@ add_bpf_program (sd_bus_message *m,
   return 0;
 }
 
-/* Append CPUQuotaPeriodUSec and CPUQuotaPerSecUSec, the way runc does.  */
+/* Return true if a write to cpu.max without a period keeps the current
+   period of the cgroup at CGROUP_PATH.  A systemd without CPUQuotaPeriodUSec
+   first writes its default period to the cpu.max of SCOPE, so the period is
+   not kept when the container runs directly in the scope.  */
+static bool
+cpu_period_is_kept (char **missing_properties, const char *cgroup_path, const char *scope)
+{
+  const char *last;
+
+  if (! property_missing_p (missing_properties, "CPUQuotaPeriodUSec"))
+    return true;
+
+  last = strrchr (cgroup_path, '/');
+  return strcmp (last ? last + 1 : cgroup_path, scope) != 0;
+}
+
+/* Append CPUQuotaPeriodUSec and CPUQuotaPerSecUSec, the way runc does.
+   CGROUP_PATH is the existing cgroup on an update, or NULL.  */
 static int
 append_cpu_quota (sd_bus_message *m, char **missing_properties,
-                  runtime_spec_schema_config_linux_resources *resources, libcrun_error_t *err)
+                  runtime_spec_schema_config_linux_resources *resources,
+                  const char *cgroup_path, const char *scope, libcrun_error_t *err)
 {
   uint64_t period = (resources->cpu && resources->cpu->period_present) ? resources->cpu->period : 0;
   int64_t quota = (resources->cpu && resources->cpu->quota_present) ? resources->cpu->quota : 0;
@@ -1594,6 +1612,17 @@ append_cpu_quota (sd_bus_message *m, char **missing_properties,
         return ret;
       if (has_period)
         period = max_period;
+      else if (period == 0 && quota > 0 && cgroup_path && cpu_period_is_kept (missing_properties, cgroup_path, scope))
+        {
+          int64_t current_quota;
+
+          /* Without a period, the kernel keeps the current one.  */
+          ret = read_cpu_max (cgroup_path, &current_quota, &max_period, &has_period, err);
+          if (UNLIKELY (ret < 0))
+            return ret;
+          if (ret > 0 && has_period)
+            period = max_period;
+        }
     }
 
   if (period && ! property_missing_p (missing_properties, "CPUQuotaPeriodUSec"))
@@ -1632,6 +1661,7 @@ append_resources (sd_bus_message *m,
                   runtime_spec_schema_config_linux_resources *resources,
                   int cgroup_mode,
                   const char *scope,
+                  const char *cgroup_path,
                   bool *devices_set,
                   bool *devices_map,
                   libcrun_error_t *err)
@@ -1690,7 +1720,7 @@ append_resources (sd_bus_message *m,
   APPEND_UINT64 ("MemorySwapMax", get_memory_swap_max);
   APPEND_UINT64 ("TasksMax", get_pids_max);
 
-  ret = append_cpu_quota (m, missing_properties, resources, err);
+  ret = append_cpu_quota (m, missing_properties, resources, cgroup_path, scope, err);
   if (UNLIKELY (ret < 0))
     return ret;
 
@@ -2078,7 +2108,7 @@ enter_systemd_cgroup_scope (runtime_spec_schema_config_linux_resources *resource
         }
     }
 
-  ret = append_resources (m, false, state_dir, resources, cgroup_mode, scope, devices_set, devices_map, err);
+  ret = append_resources (m, false, state_dir, resources, cgroup_mode, scope, NULL, devices_set, devices_map, err);
   if (UNLIKELY (ret < 0))
     goto exit;
 
@@ -2444,8 +2474,8 @@ libcrun_update_resources_systemd (struct libcrun_cgroup_status *cgroup_status,
       goto exit;
     }
 
-  ret = append_resources (m, true, state_dir, resources, cgroup_mode, cgroup_status->scope, &cgroup_status->bpf_dev_set,
-                          &devices_map, err);
+  ret = append_resources (m, true, state_dir, resources, cgroup_mode, cgroup_status->scope, cgroup_status->path,
+                          &cgroup_status->bpf_dev_set, &devices_map, err);
   if (UNLIKELY (ret < 0))
     goto exit;
 
