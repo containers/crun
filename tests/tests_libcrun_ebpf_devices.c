@@ -475,12 +475,26 @@ count_default_devices ()
   return n;
 }
 
-/* The table holds at most CRUN_DEV_MAX_RULES rules, including the default devices, and a longer list is an error.  */
+/* Whether RET and ERR are the result of setting a list of rules that does not fit in the table: it is left to the
+   generated program when the table is the smaller one of the older kernels, and it is an error otherwise.  */
+static bool
+is_too_many_rules_result (int ret, libcrun_error_t *err)
+{
+  if (libcrun_ebpf_devices_max_rules () < CRUN_DEV_MAX_RULES)
+    return ret == 1;
+
+  if (ret >= 0 || crun_error_get_errno (err) != E2BIG)
+    return false;
+  crun_error_release (err);
+  return true;
+}
+
+/* The table holds at most libcrun_ebpf_devices_max_rules () rules, including the default devices.  */
 static int
 test_too_many_rules ()
 {
   runtime_spec_schema_defs_linux_device_cgroup **devs_max, **devs_over;
-  size_t n_max = CRUN_DEV_MAX_RULES - count_default_devices ();
+  size_t n_max = libcrun_ebpf_devices_max_rules () - count_default_devices ();
   libcrun_error_t err = NULL;
   char *pin = NULL;
   uint32_t *progs = NULL;
@@ -499,9 +513,8 @@ test_too_many_rules ()
     goto exit;
 
   ret = libcrun_ebpf_devices_set (devs_over, n_max + 1, dir, &err);
-  if (ret >= 0 || crun_error_get_errno (&err) != E2BIG)
+  if (! is_too_many_rules_result (ret, &err))
     goto exit;
-  crun_error_release (&err);
 
   /* Nothing is attached when the rules do not fit.  */
   ret = libcrun_ebpf_query_cgroup_progs (path, &progs, &n_progs, &err);
@@ -509,9 +522,8 @@ test_too_many_rules ()
     goto exit;
 
   ret = libcrun_ebpf_devices_pin (devs_over, n_max + 1, &pin, &err);
-  if (ret >= 0 || crun_error_get_errno (&err) != E2BIG)
+  if (! is_too_many_rules_result (ret, &err))
     goto exit;
-  crun_error_release (&err);
 
   ret = libcrun_ebpf_devices_set (devs_max, n_max, dir, &err);
   if (ret != 0)
@@ -534,6 +546,16 @@ test_too_many_rules ()
   if (probe (dir, 'c', 100, 0, 0) != 0 || probe (dir, 'c', 100, 0, 1) != 0 || probe (dir, 'c', 60, 0, 0) != 1)
     {
       fprintf (stderr, "# test_too_many_rules: wrong access with a full table\n");
+      goto exit;
+    }
+
+  /* The rules in place are kept.  */
+  ret = libcrun_ebpf_devices_set (devs_over, n_max + 1, dir, &err);
+  if (! is_too_many_rules_result (ret, &err))
+    goto exit;
+  if (probe (dir, 'c', 100, 0, 0) != 0 || probe (dir, 'c', 100 + n_max, 0, 0) != 1)
+    {
+      fprintf (stderr, "# test_too_many_rules: rules changed by a list that does not fit\n");
       goto exit;
     }
 
@@ -938,11 +960,12 @@ exit:
   return result;
 }
 
-/* The table holds at most CRUN_DEV_MAX_RULES rules, a rule that is already there does not use another one.  */
+/* The table holds at most libcrun_ebpf_devices_max_rules () rules, a rule that is already there does not use another
+   one.  */
 static int
 test_add_too_many_rules ()
 {
-  size_t n = CRUN_DEV_MAX_RULES - count_default_devices () - 1;
+  size_t n = libcrun_ebpf_devices_max_rules () - count_default_devices () - 1;
   runtime_spec_schema_defs_linux_device_cgroup **devs;
   libcrun_error_t err = NULL;
   char path[256];

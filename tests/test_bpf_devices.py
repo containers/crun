@@ -453,13 +453,19 @@ def test_bpf_devices_memory_limit_cgroupfs():
 
 
 def run_bpf_devices_too_many_rules(cgroup_manager):
-    """A list of device rules that does not fit in the table of the filter is an error on create and on update"""
+    """The table of the filter holds 1024 rules, or 256 before Linux 5.15, where a longer list is left to the
+    generated filter.  A list that fits in neither is an error on create and on update"""
     ret = check_prerequisites(cgroup_manager)
     if ret != 0:
         return ret
 
-    # With the default devices, the list does not fit in the 1024 rules of the table.
-    too_many = [DENY_ALL] + [{'allow': True, 'type': 'c', 'major': 1000 + i, 'minor': 0, 'access': 'r'} for i in range(1024)]
+    def many(n):
+        return [DENY_ALL] + [{'allow': True, 'type': 'c', 'major': 1000 + i, 'minor': 0, 'access': 'r'} for i in range(n)]
+
+    allow_fuse = {'allow': True, 'type': 'c', 'major': 10, 'minor': 229, 'access': 'rw'}
+    # With the default devices, the list does not fit in the 1024 rules of the table, and it is too long for the
+    # generated filter too.
+    too_many = many(1024)
 
     cid = 'test-bpf-too-many-%d' % os.getpid()
 
@@ -467,16 +473,30 @@ def run_bpf_devices_too_many_rules(cgroup_manager):
         subprocess.call([get_crun_path(), "--root", get_tests_root_status(), "delete", "-f", cid],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+    def is_too_many_error(e):
+        output = e.output.decode('utf-8', errors='ignore') if e.output else ''
+        # Before Linux 5.15 the list is left to the generated filter, that cannot be loaded.
+        if "too many device rules" in output or "bpf create" in output:
+            return True
+        logger.info("unexpected error: %s", output)
+        return False
+
     try:
+        # More rules than the table holds before Linux 5.15.
+        run_and_get_output(make_fuse_config(many(300) + [allow_fuse]), hide_stderr=False, command='run', detach=True,
+                           cgroup_manager=cgroup_manager, id_container=cid)
+        if not can_open_fuse(cid):
+            logger.info("/dev/fuse is not accessible with 300 device rules")
+            return -1
+        delete()
+
         try:
             run_and_get_output(make_fuse_config(too_many), hide_stderr=False, command='run', detach=True,
                                cgroup_manager=cgroup_manager, id_container=cid)
             logger.info("the container was created with too many device rules")
             return -1
         except subprocess.CalledProcessError as e:
-            output = e.output.decode('utf-8', errors='ignore') if e.output else ''
-            if "too many device rules" not in output:
-                logger.info("unexpected error on create: %s", output)
+            if not is_too_many_error(e):
                 return -1
         finally:
             delete()
@@ -485,13 +505,11 @@ def run_bpf_devices_too_many_rules(cgroup_manager):
                            cgroup_manager=cgroup_manager, id_container=cid)
 
         try:
-            update_devices(cid, too_many)
+            update_devices(cid, too_many + [allow_fuse])
             logger.info("the device list was updated with too many device rules")
             return -1
         except subprocess.CalledProcessError as e:
-            output = e.output.decode('utf-8', errors='ignore') if e.output else ''
-            if "too many device rules" not in output:
-                logger.info("unexpected error on update: %s", output)
+            if not is_too_many_error(e):
                 return -1
 
         # The previous rules are still in place.
@@ -509,12 +527,12 @@ def run_bpf_devices_too_many_rules(cgroup_manager):
 
 
 def test_bpf_devices_too_many_rules_systemd():
-    """Test that too many device rules is an error with the systemd cgroup manager"""
+    """Test too many device rules with the systemd cgroup manager"""
     return run_bpf_devices_too_many_rules("systemd")
 
 
 def test_bpf_devices_too_many_rules_cgroupfs():
-    """Test that too many device rules is an error with the cgroupfs cgroup manager"""
+    """Test too many device rules with the cgroupfs cgroup manager"""
     return run_bpf_devices_too_many_rules("cgroupfs")
 
 
