@@ -449,6 +449,11 @@ get_bind_mount (int dirfd, const char *src, bool recursive, bool rdonly, bool no
   if (UNLIKELY (open_tree_fd < 0))
     return crun_make_error (err, errno, "open_tree `%s`", src);
 
+  /* Do not call mount_setattr(2) when there is nothing to change: it is
+     not available before Linux 5.12.  */
+  if (! rdonly && propagation == 0)
+    return get_and_reset (&open_tree_fd);
+
   ret = syscall_mount_setattr (open_tree_fd, "", AT_EMPTY_PATH | recursive_flag, &attr);
   if (UNLIKELY (ret < 0))
     return crun_make_error (err, errno, "mount_setattr `%s`", src);
@@ -2673,6 +2678,28 @@ libcrun_create_dev (libcrun_container_t *container, int devfd, int srcfd,
               ret = syscall_move_mount (srcfd, "", fd, "", MOVE_MOUNT_T_EMPTY_PATH | MOVE_MOUNT_F_EMPTY_PATH);
               if (LIKELY (ret >= 0))
                 return 0;
+            }
+          else if (crun_error_get_errno (err) == ENOSYS)
+            {
+              /* mount_setattr(2) is not available before Linux 5.12:
+                 attach the mount first, then remount it.  */
+              crun_error_release (err);
+              ret = syscall_move_mount (srcfd, "", fd, "", MOVE_MOUNT_T_EMPTY_PATH | MOVE_MOUNT_F_EMPTY_PATH);
+              if (LIKELY (ret >= 0))
+                {
+                  cleanup_close int mountedfd = -1;
+
+                  if (rel_dev)
+                    mountedfd = openat (devfd, rel_dev, O_NOFOLLOW | O_CLOEXEC | O_PATH);
+                  else
+                    mountedfd = safe_openat (get_private_data (container)->rootfsfd, rootfs,
+                                             consume_slashes (normalized_path), O_NOFOLLOW | O_CLOEXEC | O_PATH, 0, err);
+                  if (UNLIKELY (mountedfd < 0))
+                    return rel_dev ? crun_make_error (err, errno, "openat `%s`", device->path) : mountedfd;
+
+                  return do_remount (container, mountedfd, normalized_path, MS_REMOUNT | MS_BIND | MS_NOSUID | MS_NOEXEC,
+                                     NULL, err);
+                }
             }
           else
             crun_error_release (err);
@@ -6509,7 +6536,9 @@ precreate_device (libcrun_container_t *container, int devs_dirfd, size_t i, libc
   if (UNLIKELY (ret < 0))
     return ret;
 
-  return get_bind_mount (devs_dirfd, name, false, false, false, MS_PRIVATE, err);
+  /* The tmpfs is private already, and so is its clone.  Not changing the
+     propagation avoids mount_setattr(2), not available before Linux 5.12.  */
+  return get_bind_mount (devs_dirfd, name, false, false, false, 0, err);
 }
 
 /* Mount a tmpfs on PATH and create there the nodes of the devices in the
