@@ -17,6 +17,7 @@
 
 import os
 import shutil
+import subprocess
 from tests_utils import *
 
 def test_fail_prestart():
@@ -764,6 +765,21 @@ def test_poststop_hook_on_createruntime_timeout():
     hook = {"path": "/bin/sleep", "args": ["/bin/sleep", "10"], "timeout": 1}
     return _test_poststop_hook_on_create_failure(hook, 'create')
 
+def test_hook_negative_timeout():
+    """Test that a hook with a negative timeout is rejected."""
+    conf = base_config()
+    add_all_namespaces(conf)
+    conf['process']['args'] = ['/init', 'true']
+    conf['hooks'] = {"createRuntime": [{"path": "/bin/true", "timeout": -1}]}
+    try:
+        run_and_get_output(conf)
+    except subprocess.CalledProcessError as e:
+        if "negative timeout for createRuntime hook #0" in e.output.decode():
+            return 0
+        logger.error("unexpected error: %s", e.output.decode())
+        return -1
+    logger.error("the container was not refused")
+    return -1
 
 all_tests = {
     "test-fail-prestart" : test_fail_prestart,
@@ -790,6 +806,7 @@ all_tests = {
     "test-poststart-fail-deletes-container": test_poststart_fail_deletes_container,
     "test-poststop-hook-on-createruntime-failure": test_poststop_hook_on_createruntime_failure,
     "test-poststop-hook-on-createruntime-timeout": test_poststop_hook_on_createruntime_timeout,
+    "test-hook-negative-timeout": test_hook_negative_timeout,
 }
 
 if __name__ == "__main__":
