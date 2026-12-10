@@ -6619,12 +6619,39 @@ send_mounts (int sync_socket_host, struct libcrun_fd_map *fds, size_t how_many, 
   return 0;
 }
 
+/* Move to a new mount namespace where all the mounts have the propagation
+   PROPAGATION.  Return in CURRENT_MOUNTNS the mount namespace to go back to.  */
+static int
+enter_mountns_with_propagation (libcrun_container_t *container, unsigned long propagation, int *current_mountns,
+                                libcrun_error_t *err)
+{
+  cleanup_close int mountns = -1;
+  int ret;
+
+  mountns = libcrun_open_proc_file (container, "self/ns/mnt", O_RDONLY, err);
+  if (UNLIKELY (mountns < 0))
+    return mountns;
+
+  ret = unshare (CLONE_NEWNS);
+  if (UNLIKELY (ret < 0))
+    return crun_make_error (err, errno, "unshare `CLONE_NEWNS`");
+
+  *current_mountns = get_and_reset (&mountns);
+
+  ret = mount (NULL, "/", NULL, MS_REC | propagation, NULL);
+  if (UNLIKELY (ret < 0))
+    return crun_make_error (err, errno, "change the propagation of `/`");
+
+  return 0;
+}
+
 static int
 prepare_and_send_mount_mounts (libcrun_container_t *container, pid_t pid, int sync_socket_host, libcrun_error_t *err)
 {
   runtime_spec_schema_config_schema *def = container->container_def;
   cleanup_close_map struct libcrun_fd_map *mount_fds = NULL;
   bool has_userns = (get_private_data (container)->unshare_flags & CLONE_NEWUSER) ? true : false;
+  cleanup_close int current_mountns = -1;
   cleanup_free char *rootfs = NULL;
   size_t how_many = 0;
   size_t i;
@@ -6656,7 +6683,7 @@ prepare_and_send_mount_mounts (libcrun_container_t *container, pid_t pid, int sy
 
       ret = maybe_get_idmapped_mount (container, def, def->mounts[i], pid, &mount_fd, &has_mappings, err);
       if (UNLIKELY (ret < 0))
-        return ret;
+        goto restore_mountns;
 
       /* If the mount has no mappings and there is not a different user namespace, create the mount later as part of the container setup.
          Skip copy-symlink mounts: open_tree follows the symlink, losing the
@@ -6673,6 +6700,20 @@ prepare_and_send_mount_mounts (libcrun_container_t *container, pid_t pid, int sy
             propagation = MS_PRIVATE;
 
           mount_fd = get_bind_mount (-1, def->mounts[i]->source, recursive, false, nofollow, propagation, err);
+          if (UNLIKELY (mount_fd < 0) && crun_error_get_errno (err) == ENOSYS && ! (propagation & MS_UNBINDABLE))
+            {
+              /* mount_setattr(2) is not available before Linux 5.12.  Clone
+                 the mounts in a mount namespace where they already have the
+                 wanted propagation, so the clones have it too.  */
+              crun_error_release (err);
+              if (current_mountns < 0)
+                {
+                  ret = enter_mountns_with_propagation (container, propagation, &current_mountns, err);
+                  if (UNLIKELY (ret < 0))
+                    goto restore_mountns;
+                }
+              mount_fd = get_bind_mount (-1, def->mounts[i]->source, recursive, false, nofollow, 0, err);
+            }
           if (UNLIKELY (mount_fd < 0))
             crun_error_release (err);
         }
@@ -6683,7 +6724,13 @@ prepare_and_send_mount_mounts (libcrun_container_t *container, pid_t pid, int sy
       mount_fds->fds[i] = mount_fd;
     }
 
-  return send_mounts (sync_socket_host, mount_fds, how_many, def->mounts_len, err);
+  ret = send_mounts (sync_socket_host, mount_fds, how_many, def->mounts_len, err);
+
+restore_mountns:
+  if (current_mountns >= 0 && UNLIKELY (setns (current_mountns, CLONE_NEWNS) < 0) && ret >= 0)
+    return crun_make_error (err, errno, "setns `CLONE_NEWNS`");
+
+  return ret;
 }
 
 static int
