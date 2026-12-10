@@ -67,6 +67,9 @@ def test_no_mount_namespace():
     """Test a container without a mount namespace."""
     if is_rootless():
         return (77, "requires root")
+    # Without statx(STATX_MNT_ID), the mounts are left behind.
+    if not kernel_version_at_least(5, 8):
+        return (77, "requires Linux 5.8")
 
     conf = base_config()
     add_all_namespaces(conf)

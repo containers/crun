@@ -24,6 +24,10 @@ from tests_utils import *
 def check_numa_interleave():
     return os.path.exists("/sys/kernel/mm/mempolicy/weighted_interleave")
 
+def check_preferred_many():
+    """Check if MPOL_PREFERRED_MANY is supported (Linux 5.15, or a backport)."""
+    return subprocess.call([get_init_path(), "check-feature", "mempolicy-preferred-many"]) == 0
+
 def check_numa_hw():
     return os.path.exists("/proc/self/numa_maps")
 
@@ -396,6 +400,8 @@ def test_mempolicy_preferred_many_mode():
     prereq_result = check_mempolicy_prerequisites()
     if prereq_result != 0:
         return prereq_result
+    if not check_preferred_many():
+        return (77, "MPOL_PREFERRED_MANY not supported")
 
     conf = base_config()
     conf['process']['args'] = ['/init', 'cat', '/proc/self/numa_maps']

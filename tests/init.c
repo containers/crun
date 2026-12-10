@@ -1115,6 +1115,17 @@ main (int argc, char **argv)
           ret = syscall_mount_setattr (-1, "", AT_EMPTY_PATH, &attr);
           return (ret >= 0 || errno != ENOSYS) ? 0 : 1;
         }
+      else if (strcmp (argv[2], "mempolicy-preferred-many") == 0)
+        {
+#ifdef __NR_set_mempolicy
+          unsigned long nodes = 1;
+
+          /* MPOL_PREFERRED_MANY */
+          if (syscall (__NR_set_mempolicy, 5, &nodes, sizeof (nodes) * 8) == 0)
+            return 0;
+#endif
+          return 1;
+        }
       else if (strcmp (argv[2], "openat2") == 0)
         {
 #if defined __NR_openat2
