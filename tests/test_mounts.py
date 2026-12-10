@@ -1363,6 +1363,49 @@ def test_mount_mqueue_selinux_label():
         run_crun_command(['delete', '-f', cid])
 
 
+@requires_libmount
+def test_mount_cgroup2_selinux_label():
+    """Verify that a cgroup2 mount works when a mount label is set."""
+    if '+SELINUX' not in get_crun_feature_string():
+        return (77, "requires SELinux support")
+    if not os.path.exists('/sys/fs/selinux/enforce'):
+        return (77, "SELinux not enabled")
+    if not is_cgroup_v2_unified():
+        return (77, "requires cgroup v2")
+
+    import libmount
+
+    for cgroup_type in ['cgroup', 'cgroup2']:
+        conf = base_config()
+        add_all_namespaces(conf, cgroupns=True, userns=True)
+        conf['process']['args'] = ['/init', 'cat', '/proc/self/mountinfo']
+        conf['linux']['mountLabel'] = 'system_u:object_r:container_file_t:s0'
+        for mount in conf['mounts']:
+            if mount['destination'] == '/sys/fs/cgroup':
+                mount['type'] = cgroup_type
+                mount['source'] = cgroup_type
+
+        try:
+            out, _ = run_and_get_output(conf, hide_stderr=True)
+        except subprocess.CalledProcessError as e:
+            if cgroup_type == 'cgroup':
+                return (77, "mount labels not available")
+            logger.info("cgroup2 mount with a mount label failed: %s", e)
+            return -1
+
+        fd = os.memfd_create("mountinfo")
+        try:
+            os.write(fd, out.encode())
+            m = libmount.Table("/proc/self/fd/%d" % fd).find_target("/sys/fs/cgroup")
+        finally:
+            os.close(fd)
+        if m is None or m.fstype != "cgroup2":
+            logger.info("no cgroup2 mount on /sys/fs/cgroup with type %s: %s", cgroup_type, out)
+            return -1
+
+    return 0
+
+
 def test_annotation_mount_context_type():
     """Test run.oci.mount_context_type annotation for SELinux mount contexts."""
     # Check if SELinux is available and enabled
@@ -2034,6 +2077,7 @@ all_tests = {
     "mount-add-mounts-nested-userns": test_add_mounts_nested_userns,
     "mount-help": test_mount_help,
     "mount-mqueue-selinux-label": test_mount_mqueue_selinux_label,
+    "mount-cgroup2-selinux-label": test_mount_cgroup2_selinux_label,
     "annotation-mount-context-type": test_annotation_mount_context_type,
     "mount-propagation-private": test_mount_propagation_private,
     "mount-no-leak-to-host": test_mount_no_leak_to_host,
