@@ -22,6 +22,15 @@
 
 #ifdef HAVE_LINUX_IOPRIO_H
 #  include <linux/ioprio.h>
+#else
+/* <linux/ioprio.h> is part of the kernel headers since Linux 5.15, while
+   ioprio_set(2) and ioprio_get(2) are much older.  */
+#  define IOPRIO_CLASS_SHIFT 13
+#  define IOPRIO_PRIO_VALUE(class, data) (((class) << IOPRIO_CLASS_SHIFT) | (data))
+#  define IOPRIO_CLASS_RT 1
+#  define IOPRIO_CLASS_BE 2
+#  define IOPRIO_CLASS_IDLE 3
+#  define IOPRIO_WHO_PROCESS 1
 #endif
 
 #include "linux.h"
@@ -29,26 +38,23 @@
 #include "io_priority.h"
 #include <sys/sysmacros.h>
 
-#ifdef HAVE_LINUX_IOPRIO_H
 static int
 syscall_ioprio_set (int which, int who, int ioprio)
 {
-#  ifdef __NR_ioprio_set
+#ifdef __NR_ioprio_set
   return syscall (__NR_ioprio_set, which, who, ioprio);
-#  else
+#else
   (void) which;
   (void) who;
   (void) ioprio;
   errno = ENOSYS;
   return -1;
-#  endif
-}
 #endif
+}
 
 int
 libcrun_set_io_priority (pid_t pid, runtime_spec_schema_config_schema_process *process, libcrun_error_t *err)
 {
-#ifdef HAVE_LINUX_IOPRIO_H
   int ret, i, class_value, value;
   struct
   {
@@ -81,14 +87,4 @@ libcrun_set_io_priority (pid_t pid, runtime_spec_schema_config_schema_process *p
     return crun_make_error (err, errno, "failed to set io priority");
 
   return 0;
-#else
-  // If io_priority is not set then return without doing
-  // anything.
-  if (process == NULL || process->io_priority == NULL)
-    return 0;
-
-  (void) pid;
-  (void) process;
-  return crun_make_error (err, 0, "io priority not supported");
-#endif
 }
