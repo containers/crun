@@ -211,6 +211,8 @@ get_mount_id (const char *path)
   if (statx (AT_FDCWD, path, AT_SYMLINK_NOFOLLOW | AT_STATX_DONT_SYNC, STATX_MNT_ID, &stx) == 0
       && (stx.stx_mask & STATX_MNT_ID))
     return stx.stx_mnt_id;
+#else
+  (void) path;
 #endif
   return 0;
 }
