@@ -1625,6 +1625,185 @@ diagnose_mount_failure (int ret, libcrun_error_t *err, libcrun_container_t *cont
   return ret;
 }
 
+/* Undo the octal escapes of a path in /proc/self/mountinfo, in place.  */
+static void
+unescape_mountinfo_path (char *path)
+{
+  char *in, *out;
+
+  for (in = out = path; *in; out++)
+    {
+      if (in[0] == '\\' && in[1] >= '0' && in[1] <= '3' && in[2] >= '0' && in[2] <= '7' && in[3] >= '0' && in[3] <= '7')
+        {
+          *out = (char) (((in[1] - '0') << 6) | ((in[2] - '0') << 3) | (in[3] - '0'));
+          in += 4;
+        }
+      else
+        *out = *in++;
+    }
+  *out = '\0';
+}
+
+/* If PATH is DIR, or is below it, return the part of PATH that follows DIR,
+   otherwise NULL.  */
+static const char *
+path_below (const char *dir, const char *path)
+{
+  size_t len = strlen (dir);
+
+  while (len > 0 && dir[len - 1] == '/')
+    len--;
+  if (strncmp (path, dir, len) != 0)
+    return NULL;
+  path += len;
+  if (*path != '\0' && *path != '/')
+    return NULL;
+  while (*path == '/')
+    path++;
+  return path;
+}
+
+/* Tell if the mount I is below the mount ANCESTOR, given the index of the
+   parent of each of the N mounts, or -1 if it is not known.  */
+static bool
+mount_is_below (const ssize_t *parent_idx, size_t n, size_t i, size_t ancestor)
+{
+  size_t steps;
+
+  for (steps = 0; steps < n && parent_idx[i] >= 0; steps++)
+    {
+      i = parent_idx[i];
+      if (i == ancestor)
+        return true;
+    }
+  return false;
+}
+
+/* Make read-only all the mounts below the mount TOPFD is the root of,
+   mounted at TARGET.  This is what mount_setattr(2) with AT_RECURSIVE does,
+   but that is not available before Linux 5.12.  */
+static int
+make_submounts_readonly (libcrun_container_t *container, int topfd, const char *target, libcrun_error_t *err)
+{
+  cleanup_free char *buffer = NULL;
+  cleanup_free char *top_point = NULL;
+  cleanup_free int *ids = NULL;
+  cleanup_free int *parents = NULL;
+  cleanup_free char **points = NULL;
+  cleanup_free ssize_t *parent_idx = NULL;
+  size_t i, j, n = 0, allocated = 0;
+  char *line, *saveptr = NULL;
+  ssize_t top = -1;
+  char path[64];
+  int procfd;
+  int ret;
+
+  procfd = get_procfd (get_private_data (container), err);
+  if (UNLIKELY (procfd < 0))
+    return procfd;
+
+  /* The mounts are found by their mount points, as the mount ID of a file
+     descriptor is in /proc/self/fdinfo, which, on the kernels that need
+     this, cannot be read when root is not mapped in the user namespace.  */
+  snprintf (path, sizeof (path), "self/fd/%d", topfd);
+  ret = safe_readlinkat (procfd, path, &top_point, 0, err);
+  if (UNLIKELY (ret < 0))
+    return ret;
+
+  ret = read_all_file_at (procfd, "self/mountinfo", &buffer, NULL, err);
+  if (UNLIKELY (ret < 0))
+    return ret;
+
+  for (line = strtok_r (buffer, "\n", &saveptr); line; line = strtok_r (NULL, "\n", &saveptr))
+    {
+      char *field_saveptr = NULL;
+      char *fields[5];
+      size_t f;
+
+      for (f = 0; f < 5; f++)
+        {
+          fields[f] = strtok_r (f == 0 ? line : NULL, " ", &field_saveptr);
+          if (fields[f] == NULL)
+            break;
+        }
+      if (f < 5)
+        continue;
+
+      if (n == allocated)
+        {
+          allocated = allocated ? allocated * 2 : 64;
+          ids = xrealloc (ids, allocated * sizeof (*ids));
+          parents = xrealloc (parents, allocated * sizeof (*parents));
+          points = xrealloc (points, allocated * sizeof (*points));
+        }
+
+      ids[n] = (int) strtol (fields[0], NULL, 10);
+      parents[n] = (int) strtol (fields[1], NULL, 10);
+      points[n] = fields[4];
+      unescape_mountinfo_path (points[n]);
+      /* Of the mounts with the same mount point, the last one covers the
+         others.  */
+      if (strcmp (points[n], top_point) == 0)
+        top = n;
+      n++;
+    }
+
+  if (UNLIKELY (top < 0))
+    return crun_make_error (err, 0, "cannot find the mount of `%s`", target);
+
+  parent_idx = xmalloc (n * sizeof (*parent_idx));
+  for (i = 0; i < n; i++)
+    {
+      parent_idx[i] = -1;
+      for (j = 0; j < n; j++)
+        if (j != i && ids[j] == parents[i])
+          {
+            parent_idx[i] = j;
+            break;
+          }
+    }
+
+  for (i = 0; i < n; i++)
+    {
+      cleanup_close int fd = -1;
+      bool covered = false;
+      const char *rel;
+
+      if (! mount_is_below (parent_idx, n, i, top))
+        continue;
+
+      rel = path_below (top_point, points[i]);
+      if (rel == NULL || *rel == '\0')
+        continue;
+
+      /* A mount is not reachable when a mount that is not one of its
+         parents is mounted on its mount point, or above it.  The container
+         cannot use such a mount either.  */
+      for (j = 0; j < n && ! covered; j++)
+        covered = j != i && mount_is_below (parent_idx, n, j, top) && path_below (points[j], points[i])
+                  && ! mount_is_below (parent_idx, n, i, j);
+      if (covered)
+        continue;
+
+      fd = openat (topfd, rel, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+      if (fd < 0)
+        {
+          /* If the mount point cannot be reached here, with all the
+             capabilities in the user namespace, the container cannot
+             reach it either.  */
+          if (errno == ENOENT || errno == EACCES)
+            continue;
+          return crun_make_error (err, errno, "open `%s`", points[i]);
+        }
+
+      ret = do_remount (container, fd, points[i], MS_REMOUNT | MS_BIND | MS_RDONLY, NULL, err);
+      if (UNLIKELY (ret < 0))
+        return ret;
+    }
+
+  return 0;
+}
+
 /* When creating a fresh sysfs mount fails inside a user namespace, fall back to
    bind mounting the host /sys.  Returns 0 when the fallback handled the mount,
    > 0 when it does not apply (the caller must report the original failure),
@@ -1666,55 +1845,42 @@ sysfs_userns_fallback (libcrun_container_t *container, const char *target,
       mountfd = get_bind_mount (AT_FDCWD, "/sys", true, true, false, MS_PRIVATE, err);
     }
 
-  if (cgroup_mount == NULL)
+  if (mountfd >= 0)
     {
-      if (mountfd >= 0)
+      ret = fs_move_mount_to (mountfd, targetfd, NULL);
+      if (UNLIKELY (ret < 0))
+        return crun_make_error (err, errno, "move mount `/sys` to `%s`", real_target);
+    }
+  else
+    {
+      /* mount_setattr(2) is not available before Linux 5.12: bind mount
+         /sys by path, and make the mounts below it read-only one by one.  */
+      crun_error_release (err);
+      if (sys_old_root_fd >= 0)
         {
-          ret = fs_move_mount_to (mountfd, targetfd, NULL);
-          if (UNLIKELY (ret < 0))
-            return crun_make_error (err, errno, "move mount `/sys` to `%s`", real_target);
+          cleanup_free char *sys_path = NULL;
+          proc_fd_path_t sys_root_path;
+
+          get_proc_self_fd_path (sys_root_path, sys_old_root_fd);
+          xasprintf (&sys_path, "%s/sys", sys_root_path);
+          ret = mount (sys_path, real_target, NULL, MS_BIND | MS_REC, NULL);
         }
       else
-        {
-          crun_error_release (err);
-          if (sys_old_root_fd >= 0)
-            {
-              cleanup_free char *sys_path = NULL;
-              proc_fd_path_t sys_root_path;
-
-              get_proc_self_fd_path (sys_root_path, sys_old_root_fd);
-              xasprintf (&sys_path, "%s/sys", sys_root_path);
-              ret = mount (sys_path, real_target, NULL, MS_BIND | MS_REC, NULL);
-            }
-          else
-            ret = mount ("/sys", real_target, NULL, MS_BIND | MS_REC, NULL);
-          if (UNLIKELY (ret < 0))
-            return crun_make_error (err, errno, "bind mount `/sys` from the host");
-        }
-
-      sysfd = open_mount_target (container, target, err);
-      if (UNLIKELY (sysfd < 0))
-        return sysfd;
-
-      ret = do_remount (container, sysfd, target,
-                        MS_REMOUNT | MS_BIND | (mountflags & ~ALL_PROPAGATIONS),
-                        NULL, err);
+        ret = mount ("/sys", real_target, NULL, MS_BIND | MS_REC, NULL);
       if (UNLIKELY (ret < 0))
-        return ret;
-
-      return do_masked_or_readonly_path (container, "/sys/fs/cgroup", true, false, err);
+        return crun_make_error (err, errno, "bind mount `/sys` from the host");
     }
-
-  if (UNLIKELY (mountfd < 0))
-    return mountfd;
-
-  ret = fs_move_mount_to (mountfd, targetfd, NULL);
-  if (UNLIKELY (ret < 0))
-    return crun_make_error (err, errno, "move mount to `%s`", real_target);
 
   sysfd = open_mount_target (container, target, err);
   if (UNLIKELY (sysfd < 0))
     return sysfd;
+
+  if (mountfd < 0)
+    {
+      ret = make_submounts_readonly (container, sysfd, target, err);
+      if (UNLIKELY (ret < 0))
+        return ret;
+    }
 
   ret = do_remount (container, sysfd, target,
                     MS_REMOUNT | MS_BIND | (mountflags & ~ALL_PROPAGATIONS),
@@ -1722,7 +1888,7 @@ sysfs_userns_fallback (libcrun_container_t *container, const char *target,
   if (UNLIKELY (ret < 0))
     return ret;
 
-  if (mount_option_exists (cgroup_mount, "ro") || mount_option_exists (cgroup_mount, "rro"))
+  if (cgroup_mount == NULL || mount_option_exists (cgroup_mount, "ro") || mount_option_exists (cgroup_mount, "rro"))
     {
       ret = do_masked_or_readonly_path (container, "/sys/fs/cgroup", true, false, err);
       if (UNLIKELY (ret < 0))
