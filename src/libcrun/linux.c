@@ -3509,6 +3509,14 @@ process_single_mount (libcrun_container_t *container, const char *rootfs,
               bind_source = (mount->source[1] == '\0') ? "." : mount->source + 1;
             }
           ret = get_bind_mount (bind_dirfd, bind_source, true, true, extra_flags & OPTION_SRC_NOFOLLOW, MS_PRIVATE, err);
+          if (UNLIKELY (ret < 0) && crun_error_get_errno (err) == ENOSYS)
+            {
+              /* mount_setattr(2) is not available before Linux 5.12: take
+                 the clone as it is, it gets its flags from the remount
+                 below, and the propagation of the rootfs from its source.  */
+              crun_error_release (err);
+              ret = get_bind_mount (bind_dirfd, bind_source, true, false, extra_flags & OPTION_SRC_NOFOLLOW, 0, err);
+            }
           if (UNLIKELY (ret < 0))
             return ret;
 
