@@ -524,7 +524,8 @@ def running_on_systemd():
         return "systemd" in f.readline()
 
 def systemctl_show(unit, prop, user=False):
-    cmd = ['systemctl'] + (['--user'] if user else []) + ['show', '-P', prop, unit]
+    # Not -P, which needs systemd 246.
+    cmd = ['systemctl'] + (['--user'] if user else []) + ['show', '--property=' + prop, '--value', unit]
     try:
         return subprocess.check_output(cmd, stderr=subprocess.DEVNULL, close_fds=False).decode().strip()
     except Exception:
