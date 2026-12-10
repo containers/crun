@@ -502,10 +502,13 @@ def test_exec_cpu_affinity():
             logger.info("current cpu mask %s != %s", mask, current_cpu_mask)
             return -1
 
-        mask = exec_and_get_affinity_mask(cid, {"initial" : "0-1"})
-        if mask != "0-1":
-            logger.info("cpu mask %s != 0-1", mask)
-            return -1
+        # Before Linux 6.2, joining a cpuset cgroup resets the CPU affinity,
+        # so without "final" the initial one is not kept.
+        if kernel_version_at_least(6, 2):
+            mask = exec_and_get_affinity_mask(cid, {"initial" : "0-1"})
+            if mask != "0-1":
+                logger.info("cpu mask %s != 0-1", mask)
+                return -1
 
         mask = exec_and_get_affinity_mask(cid, {"final" : "0-2"})
         if mask != "0-2":
