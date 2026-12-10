@@ -221,6 +221,8 @@ def test_update_blkio_weight():
     """Test updating blkio weight on a running container."""
     if is_rootless():
         return (77, "requires root for cgroup update")
+    if not is_blkio_weight_available():
+        return (77, "blkio weight not available")
 
     conf = base_config()
     add_all_namespaces(conf, cgroupns=True)
@@ -238,9 +240,6 @@ def test_update_blkio_weight():
         return 0
 
     except subprocess.CalledProcessError as e:
-        output = e.output.decode('utf-8', errors='ignore') if e.output else ''
-        if "blkio" in output.lower() or "io" in output.lower() or "cgroup" in output.lower():
-            return (77, "blkio cgroup not available")
         logger.info("test failed: %s", e)
         return -1
     except Exception as e:

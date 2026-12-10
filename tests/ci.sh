@@ -115,6 +115,60 @@ skip_runc_tests() {
     done <tests/runc-integration-skip.txt
 }
 
+# Run the test suite in a VM, with both cgroup managers as root, and
+# rootless.  PYTHON, if set, is the Python to run the tests with.
+check_in_vm() {
+    group configure ./configure --enable-werror --disable-dl ${PYTHON:+PYTHON="$PYTHON"}
+    # Without tests/init only the unit tests are run, and they pass.
+    if ! grep -qx "BUILD_STATIC_TESTS_TRUE=''" config.log; then
+        echo "tests/init cannot be built, is glibc-static installed?" >&2
+        exit 1
+    fi
+    group build make -j "$(nproc)"
+
+    group "tests as root" \
+        sudo make check || dump_log
+    group "tests as root, systemd cgroup manager" \
+        sudo make check-systemd || dump_log
+    # Without cgroup delegation, containers run without a cgroup.
+    group "tests as rootless" \
+        make check || dump_log
+}
+
+# Build and install json-c from source, for distributions where it is
+# older than the one crun needs.
+install_json_c() {
+    local version=0.17-20230812
+    local sha256=024d302a3aadcbf9f78735320a6d5aedf8b77876c8ac8bbb95081ca55054c7eb
+    local dir
+    dir=$(mktemp -d)
+    curl -sSfL --retry 5 -o "$dir/json-c.tar.gz" \
+        "https://github.com/json-c/json-c/archive/refs/tags/json-c-$version.tar.gz"
+    sha256sum --strict --check - <<<"$sha256 *$dir/json-c.tar.gz"
+    tar -C "$dir" -xzf "$dir/json-c.tar.gz" --strip-components=1
+    cmake -S "$dir" -B "$dir/build" -DCMAKE_INSTALL_PREFIX=/usr/local \
+        -DBUILD_TESTING=OFF -DBUILD_STATIC_LIBS=OFF
+    make -C "$dir/build" -j "$(nproc)"
+    sudo make -C "$dir/build" install
+    sudo ldconfig
+}
+
+# Install the build and test dependencies on Debian 11 or Ubuntu 20.04.
+install_old_kernel_deps() {
+    # Debian 11 security updates are only in the archive now.
+    sudo sed -i 's|security.debian.org/debian-security|archive.debian.org/debian-security|' \
+        /etc/apt/sources.list
+    sudo apt-get -q -o Acquire::Check-Valid-Until=false update
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -q -y \
+        autoconf automake cmake curl gcc git libc6-dev libcap-dev \
+        libjson-c-dev libseccomp-dev libsystemd-dev libtool make \
+        pkg-config python3.9
+    # Ubuntu 20.04 has json-c 0.13.
+    if ! pkg-config --atleast-version=0.14 json-c; then
+        group "build json-c" install_json_c
+    fi
+}
+
 case "$test_name" in
 disable-systemd)
     build --disable-systemd
@@ -194,29 +248,25 @@ check-systemd)
         ./tests/run_rootless_systemd.sh
     ;;
 check-cgroup-v1)
-    # Run the test suite on a cgroup v1 host, with both cgroup managers
-    # as root, and rootless.  This runs inside a VM, see the cgroup-v1
-    # job in .github/workflows/test.yaml.
+    # Run the test suite on a cgroup v1 host.  This runs inside a VM, see
+    # the cgroup-v1 job in .github/workflows/test.yaml.
     if [ "$(stat -f -c %T /sys/fs/cgroup)" != tmpfs ]; then
         echo "not a cgroup v1 host" >&2
         exit 1
     fi
-
-    group configure ./configure --enable-werror --disable-dl
-    # Without tests/init only the unit tests are run, and they pass.
-    if ! grep -qx "BUILD_STATIC_TESTS_TRUE=''" config.log; then
-        echo "tests/init cannot be built, is glibc-static installed?" >&2
-        exit 1
-    fi
-    group build make -j "$(nproc)"
-
-    group "tests as root, cgroup v1" \
-        sudo make check || dump_log
-    group "tests as root, cgroup v1, systemd cgroup manager" \
-        sudo make check-systemd || dump_log
-    # With no cgroup delegation on cgroup v1, containers run without a cgroup.
-    group "tests as rootless, cgroup v1" \
-        make check || dump_log
+    check_in_vm
+    ;;
+old-kernel-deps)
+    # Install the dependencies in the VM of the old-kernel job in
+    # .github/workflows/test.yaml.
+    install_old_kernel_deps
+    ;;
+check-old-kernel)
+    # Run the test suite on an old kernel, without mount_setattr(2) and
+    # other recent features.  This runs inside a VM, see the old-kernel
+    # job in .github/workflows/test.yaml.
+    # The test suite needs Python 3.9, and Ubuntu 20.04 has 3.8.
+    PYTHON=$(command -v python3.9) check_in_vm
     ;;
 podman | centos10-build)
     sudo mkdir -p /var/lib/containers /var/tmp
