@@ -5,7 +5,13 @@ summary: Run tmt's integration tests
 plan:
   import:
     url: https://github.com/teemtee/tmt
-    # Pinned until https://github.com/teemtee/tmt/issues/5427 is fixed.
-    ref: 698be31928f744f49fe039dba886bb4f5ec19129
     path: /plans/friends
     name: /podman
+    adjust-plans:
+      # TODO: These will not be needed after https://github.com/teemtee/tmt/pull/5362
+      - prepare+:
+          - how: artifact
+            order: 40
+            provide: copr.repository:rhcontainerbot/podman-next
+            # Higher priority value than the default 50 from the testing-farm artifacts
+            default-repository-priority: 75

@@ -38,6 +38,13 @@ srpm_build_deps:
   - git-archive-all
   - make
 
+_:
+  - # TODO: Remove this when it is made the default
+    &multihost-pipeline-settings
+    settings:
+      pipeline:
+        type: tmt-multihost
+
 actions:
   # This action runs only on copr build jobs
   create-archive:
@@ -92,11 +99,7 @@ jobs:
       failure_comment:
         message: "TMT tests failed. @containers/packit-build please check."
     targets: *fedora_copr_targets
-    tf_extra_params:
-      environments:
-        - artifacts:
-          - type: repository-file
-            id: https://copr.fedorainfracloud.org/coprs/rhcontainerbot/podman-next/repo/fedora-$releasever/rhcontainerbot-podman-next-fedora-$releasever.repo
+    tf_extra_params: *multihost-pipeline-settings
 
   # Podman system tests for CentOS Stream
   - job: tests
@@ -104,11 +107,7 @@ jobs:
     packages: [crun-centos]
     notifications: *test_failure_notification
     targets: *centos_copr_targets
-    tf_extra_params:
-      environments:
-        - artifacts:
-          - type: repository-file
-            id: https://copr.fedorainfracloud.org/coprs/rhcontainerbot/podman-next/repo/centos-stream-$releasever/rhcontainerbot-podman-next-centos-stream-$releasever.repo
+    tf_extra_params: *multihost-pipeline-settings
 
   - job: propose_downstream
     trigger: release
