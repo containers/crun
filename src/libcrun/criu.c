@@ -266,7 +266,7 @@ load_wrapper (struct libcriu_wrapper_s **wrapper_out, libcrun_error_t *err)
   LOAD_CRIU_FUNCTION (criu_set_track_mem, false);
   LOAD_CRIU_FUNCTION (criu_set_work_dir_fd, false);
   LOAD_CRIU_FUNCTION (criu_set_lsm_profile, false);
-  LOAD_CRIU_FUNCTION (criu_set_lsm_mount_context, false);
+  LOAD_CRIU_FUNCTION (criu_set_lsm_mount_context, true);
 #  if ! defined STATIC || defined CRIU_CONFIG_FILE
   LOAD_CRIU_FUNCTION (criu_set_config_file, true);
 #  endif
@@ -1701,6 +1701,9 @@ libcrun_container_restore_linux_criu (libcrun_container_status_t *status, libcru
 
   if (cr_options->lsm_mount_context != NULL)
     {
+      if (libcriu_wrapper->criu_set_lsm_mount_context == NULL)
+        return crun_make_error (err, 0, "CRIU: --lsm-mount-context requires libcriu >= 3.17");
+
       ret = libcriu_wrapper->criu_set_lsm_mount_context (cr_options->lsm_mount_context);
       if (UNLIKELY (ret != 0))
         return crun_make_error (err, -ret, "error setting LSM mount context to `%s`", cr_options->lsm_mount_context);
