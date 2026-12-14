@@ -48,6 +48,15 @@
 
 #ifdef HAVE_LINUX_IOPRIO_H
 #  include <linux/ioprio.h>
+#else
+/* <linux/ioprio.h> is part of the kernel headers since Linux 5.15, while
+   ioprio_set(2) and ioprio_get(2) are much older.  */
+#  define IOPRIO_CLASS_SHIFT 13
+#  define IOPRIO_PRIO_VALUE(class, data) (((class) << IOPRIO_CLASS_SHIFT) | (data))
+#  define IOPRIO_CLASS_RT 1
+#  define IOPRIO_CLASS_BE 2
+#  define IOPRIO_CLASS_IDLE 3
+#  define IOPRIO_WHO_PROCESS 1
 #endif
 
 #ifdef HAVE_SECCOMP
@@ -87,21 +96,18 @@
     } while (0)
 #endif
 
-#ifdef HAVE_LINUX_IOPRIO_H
 static int
 syscall_ioprio_get (int which, int who)
 {
-#  ifdef __NR_ioprio_get
+#ifdef __NR_ioprio_get
   return syscall (__NR_ioprio_get, which, who);
-#  else
+#else
   (void) which;
   (void) who;
-  (void) ioprio;
   errno = ENOSYS;
   return -1;
-#  endif
-}
 #endif
+}
 
 struct mount_attr_s
 {
@@ -1005,7 +1011,6 @@ main (int argc, char **argv)
 
   if (strcmp (argv[1], "ioprio") == 0)
     {
-#ifdef HAVE_LINUX_IOPRIO_H
       int ret = syscall_ioprio_get (IOPRIO_WHO_PROCESS, 0);
       if (ret >= 0)
         {
@@ -1013,9 +1018,6 @@ main (int argc, char **argv)
           return 0;
         }
       error (EXIT_FAILURE, errno, "`ioprio_get` failed");
-#else
-      error (EXIT_FAILURE, 0, "`ioprio_get` not supported");
-#endif
     }
 
   if (strcmp (argv[1], "ls") == 0)
@@ -1070,10 +1072,8 @@ main (int argc, char **argv)
 
       if (strcmp (argv[2], "ioprio") == 0)
         {
-#ifdef HAVE_LINUX_IOPRIO_H
           if (syscall_ioprio_get (IOPRIO_WHO_PROCESS, 0) >= 0)
             return 0;
-#endif
           return 1;
         }
       if (strcmp (argv[2], "idmapped-mounts") == 0)
@@ -1104,6 +1104,27 @@ main (int argc, char **argv)
 #else
           return 1;
 #endif
+        }
+      else if (strcmp (argv[2], "mount_setattr") == 0)
+        {
+          struct mount_attr_s attr = {
+            0,
+          };
+          int ret;
+
+          ret = syscall_mount_setattr (-1, "", AT_EMPTY_PATH, &attr);
+          return (ret >= 0 || errno != ENOSYS) ? 0 : 1;
+        }
+      else if (strcmp (argv[2], "mempolicy-preferred-many") == 0)
+        {
+#ifdef __NR_set_mempolicy
+          unsigned long nodes = 1;
+
+          /* MPOL_PREFERRED_MANY */
+          if (syscall (__NR_set_mempolicy, 5, &nodes, sizeof (nodes) * 8) == 0)
+            return 0;
+#endif
+          return 1;
         }
       else if (strcmp (argv[2], "openat2") == 0)
         {

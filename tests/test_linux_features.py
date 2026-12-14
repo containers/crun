@@ -1453,7 +1453,7 @@ def test_sysfs_userns_no_netns_no_cgroup_mount():
         return -1
 
 
-def test_sysfs_userns_no_netns_with_cgroup_mount():
+def test_sysfs_userns_no_netns_with_cgroup_mount(mappings=None):
     """Test sysfs mount in user namespace without network namespace but with cgroup mount.
 
     This exercises linux.c:1195-1203 - the fallback path where sysfs mount fails
@@ -1466,6 +1466,9 @@ def test_sysfs_userns_no_netns_with_cgroup_mount():
     add_all_namespaces(conf, userns=True, netns=False)
     conf['process']['args'] = ['/init', 'true']
     conf['process']['user'] = {'uid': 0, 'gid': 0}
+    if mappings is not None:
+        conf['linux']['uidMappings'] = mappings
+        conf['linux']['gidMappings'] = mappings
 
     # Set up mounts with sysfs AND /sys/fs/cgroup mount
     # This exercises the has_mount_for() == true branch at linux.c:1195
@@ -1489,7 +1492,8 @@ def test_sysfs_userns_no_netns_with_cgroup_mount():
     ]
 
     try:
-        out, _ = run_and_get_output(conf, hide_stderr=False)
+        chown_to = mappings[0]['hostID'] if mappings else None
+        out, _ = run_and_get_output(conf, hide_stderr=False, chown_rootfs_to=chown_to)
         return 0
 
     except subprocess.CalledProcessError as e:
@@ -1498,6 +1502,19 @@ def test_sysfs_userns_no_netns_with_cgroup_mount():
     except Exception as e:
         logger.info("test failed: %s", e)
         return -1
+
+
+def test_sysfs_userns_no_netns_root_not_mapped():
+    """Same as above, with the host root not mapped in the user namespace.
+
+    Without mount_setattr(2), the mounts below /sys are made read-only one
+    by one, and the container process has less access to /proc and /sys.
+    """
+    if is_rootless():
+        return (77, "requires root privileges")
+
+    mappings = [{"containerID": 0, "hostID": 1, "size": 65536}]
+    return test_sysfs_userns_no_netns_with_cgroup_mount(mappings)
 
 
 def test_masked_path_directory():
@@ -1852,6 +1869,7 @@ all_tests = {
     "hostname-and-domainname": test_hostname_and_domainname,
     "sysfs-userns-no-netns-no-cgroup": test_sysfs_userns_no_netns_no_cgroup_mount,
     "sysfs-userns-no-netns-with-cgroup": test_sysfs_userns_no_netns_with_cgroup_mount,
+    "sysfs-userns-no-netns-root-not-mapped": test_sysfs_userns_no_netns_root_not_mapped,
     "masked-path-directory": test_masked_path_directory,
     "readonly-path-existing": test_readonly_path_existing,
     "keyring-explicit": test_keyring_explicit,

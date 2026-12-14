@@ -754,6 +754,8 @@ def test_cgroup_io_weight():
     """Test cgroup IO weight configuration."""
     if is_rootless():
         return (77, "io cgroup requires root")
+    if not is_blkio_weight_available():
+        return (77, "blkio weight not available")
 
     conf = base_config()
     add_all_namespaces(conf, cgroupns=True)
@@ -772,9 +774,6 @@ def test_cgroup_io_weight():
         return 0
 
     except subprocess.CalledProcessError as e:
-        output = e.output.decode('utf-8', errors='ignore') if e.output else ''
-        if "cgroup" in output.lower() or "io" in output.lower():
-            return (77, "io cgroup not available")
         logger.info("test failed: %s", e)
         return -1
     except Exception as e:

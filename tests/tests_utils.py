@@ -37,7 +37,7 @@ logger = logging.getLogger('crun.tests')
 
 # Export logger for use in test files
 __all__ = ['logger', 'base_config', 'run_and_get_output', 'run_crun_command', 'run_crun_command_raw',
-           'parse_proc_status', 'add_all_namespaces', 'tests_main', 'is_rootless', 'is_openat2_available',
+           'parse_proc_status', 'add_all_namespaces', 'tests_main', 'is_rootless', 'is_openat2_available', 'is_mount_setattr_available', 'kernel_version_at_least', 'is_blkio_weight_available',
            'is_cgroup_v2_unified', 'is_sched_deadline_available', 'get_crun_feature_string', 'running_on_systemd',
            'systemctl_show',
            'get_tests_root', 'get_tests_root_status', 'get_init_path', 'get_crun_path',
@@ -524,7 +524,8 @@ def running_on_systemd():
         return "systemd" in f.readline()
 
 def systemctl_show(unit, prop, user=False):
-    cmd = ['systemctl'] + (['--user'] if user else []) + ['show', '-P', prop, unit]
+    # Not -P, which needs systemd 246.
+    cmd = ['systemctl'] + (['--user'] if user else []) + ['show', '--property=' + prop, '--value', unit]
     try:
         return subprocess.check_output(cmd, stderr=subprocess.DEVNULL, close_fds=False).decode().strip()
     except Exception:
@@ -551,8 +552,34 @@ def is_openat2_available():
     """Check if openat2(2) works; it can be blocked by a seccomp filter, see tests/no_openat2."""
     return subprocess.call([get_init_path(), "check-feature", "openat2"]) == 0
 
+def is_mount_setattr_available():
+    """Check if mount_setattr(2) is available; it is not before Linux 5.12."""
+    return subprocess.call([get_init_path(), "check-feature", "mount_setattr"]) == 0
+
+def kernel_version_at_least(major, minor):
+    """Check if the running kernel is at least version MAJOR.MINOR."""
+    try:
+        kmajor, kminor = os.uname().release.split('.')[:2]
+        return (int(kmajor), int(kminor)) >= (major, minor)
+    except ValueError:
+        return False
+
 def is_cgroup_v2_unified():
     return subprocess.check_output("stat -c%T -f /sys/fs/cgroup".split()).decode("utf-8").strip() == "cgroup2fs"
+
+def is_blkio_weight_available():
+    """On cgroup v1, the blkio weight needs an I/O scheduler supporting it (CFQ or BFQ)."""
+    if is_cgroup_v2_unified():
+        return True
+    # The root cgroup has no blkio.bfq.weight, so look in a new one.
+    try:
+        cgroup = tempfile.mkdtemp(prefix="crun-test-", dir="/sys/fs/cgroup/blkio")
+    except OSError:
+        return False
+    try:
+        return any(os.path.exists(os.path.join(cgroup, f)) for f in ("blkio.weight", "blkio.bfq.weight"))
+    finally:
+        os.rmdir(cgroup)
 
 def is_sched_deadline_available():
     """Check if SCHED_DEADLINE is available in the kernel."""
