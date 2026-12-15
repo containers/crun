@@ -213,7 +213,7 @@ test_set_rlimits ()
     return 77; /* SKIP */
 
   /* Test with NULL rlimits - should succeed */
-  ret = libcrun_set_rlimits (NULL, 0, &err);
+  ret = libcrun_set_rlimits (NULL, 0, false, &err);
   if (ret < 0)
     {
       crun_error_release (&err);
@@ -459,7 +459,7 @@ test_rlimits_zero_length ()
   int ret;
 
   /* Test with empty array */
-  ret = libcrun_set_rlimits (rlimits, 0, &err);
+  ret = libcrun_set_rlimits (rlimits, 0, false, &err);
   if (ret < 0)
     {
       crun_error_release (&err);

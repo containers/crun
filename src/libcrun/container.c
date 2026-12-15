@@ -4507,12 +4507,13 @@ libcrun_container_exec_with_options (libcrun_context_t *context, const char *id,
     }
 
   /* This must be done before we enter a user namespace.  If the process does
-     not specify any rlimits, use the ones from the container configuration.  */
+     not specify any rlimits, use the ones from the container configuration,
+     as long as the caller is allowed to set them.  */
   if (process->rlimits_len == 0 && container->container_def->process)
     ret = libcrun_set_rlimits (container->container_def->process->rlimits,
-                               container->container_def->process->rlimits_len, err);
+                               container->container_def->process->rlimits_len, true, err);
   else
-    ret = libcrun_set_rlimits (process->rlimits, process->rlimits_len, err);
+    ret = libcrun_set_rlimits (process->rlimits, process->rlimits_len, false, err);
   if (UNLIKELY (ret < 0))
     return ret;
 

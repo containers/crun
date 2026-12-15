@@ -5550,7 +5550,7 @@ get_rlimit_resource (const char *name)
 
 int
 libcrun_set_rlimits (runtime_spec_schema_config_schema_process_rlimits_element **new_rlimits, size_t len,
-                     libcrun_error_t *err)
+                     bool best_effort, libcrun_error_t *err)
 {
   size_t i, j;
   /* Check for duplicate rlimit types.  */
@@ -5576,7 +5576,20 @@ libcrun_set_rlimits (runtime_spec_schema_config_schema_process_rlimits_element *
                      (unsigned long long) limit.rlim_cur,
                      (unsigned long long) limit.rlim_max);
       if (UNLIKELY (setrlimit (resource, &limit) < 0))
-        return crun_make_error (err, errno, "setrlimit `%s`", type);
+        {
+          struct rlimit cur;
+
+          /* An unprivileged process cannot raise its hard limit, use
+             the current one instead.  */
+          if (! best_effort || errno != EPERM || getrlimit (resource, &cur) < 0 || limit.rlim_max <= cur.rlim_max)
+            return crun_make_error (err, errno, "setrlimit `%s`", type);
+
+          limit.rlim_max = cur.rlim_max;
+          if (limit.rlim_cur > limit.rlim_max)
+            limit.rlim_cur = limit.rlim_max;
+          if (UNLIKELY (setrlimit (resource, &limit) < 0))
+            return crun_make_error (err, errno, "setrlimit `%s`", type);
+        }
     }
   return 0;
 }
@@ -7548,7 +7561,7 @@ libcrun_run_linux_container (libcrun_container_t *container, container_entrypoin
   /* This must be done before we enter a user namespace.  */
   if (def->process)
     {
-      ret = libcrun_set_rlimits (def->process->rlimits, def->process->rlimits_len, err);
+      ret = libcrun_set_rlimits (def->process->rlimits, def->process->rlimits_len, false, err);
       if (UNLIKELY (ret < 0))
         return ret;
     }
