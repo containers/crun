@@ -6963,16 +6963,25 @@ receive_mounts (struct libcrun_fd_map *fds, int sync_socket_container, libcrun_e
    its namespaces with crun exec before the container is started) requires
    CAP_SYS_PTRACE in the user namespace crun runs in.  The capability check
    is done before creating the container user namespace, where the process
-   has all capabilities.  */
+   has all capabilities.
+
+   Changing the credentials of the init resets its dumpable flag to the
+   value of fs.suid_dumpable, so this is done again after set_id_init.  At
+   that point, if crun has no CAP_SYS_PTRACE, make the init dumpable again
+   when its user namespace was created by crun, as there is no other
+   unprivileged process in it.  When an existing user namespace is joined,
+   its processes could access the init, so leave the flag as it is.  */
 static int
-set_init_non_dumpable (libcrun_container_t *container, libcrun_error_t *err)
+set_init_dumpable (libcrun_container_t *container, bool restore_dumpable, libcrun_error_t *err)
 {
   int ret;
 
-  if (! container->host_has_cap_sys_ptrace)
+  if (container->host_has_cap_sys_ptrace)
+    ret = prctl (PR_SET_DUMPABLE, 0, 0, 0, 0);
+  else if (restore_dumpable)
+    ret = prctl (PR_SET_DUMPABLE, 1, 0, 0, 0);
+  else
     return 0;
-
-  ret = prctl (PR_SET_DUMPABLE, 0, 0, 0, 0);
   if (UNLIKELY (ret < 0))
     return crun_make_error (err, errno, "prctl (PR_SET_DUMPABLE)");
 
@@ -7166,7 +7175,7 @@ init_container (libcrun_container_t *container, int sync_socket_container, struc
 
   /* Do it before joining any namespace, otherwise the process would be
      visible in a joined PID namespace while it is still dumpable.  */
-  ret = set_init_non_dumpable (container, err);
+  ret = set_init_dumpable (container, false, err);
   if (UNLIKELY (ret < 0))
     return ret;
 
@@ -7344,7 +7353,7 @@ init_container (libcrun_container_t *container, int sync_socket_container, struc
 
       /* Changing the credentials resets the dumpable flag to the value of
          fs.suid_dumpable, so set it again.  */
-      ret = set_init_non_dumpable (container, err);
+      ret = set_init_dumpable (container, init_status->userns_index < 0, err);
       if (UNLIKELY (ret < 0))
         return ret;
     }
