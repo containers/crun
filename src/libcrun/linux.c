@@ -6366,6 +6366,23 @@ get_idmapped_option (runtime_spec_schema_defs_mount *mnt, bool *recursive)
   return NULL;
 }
 
+static bool
+has_idmapped_mounts (runtime_spec_schema_config_schema *def)
+{
+  size_t i;
+
+  for (i = 0; i < def->mounts_len; i++)
+    {
+      runtime_spec_schema_defs_mount *mnt = def->mounts[i];
+      bool recursive = false;
+
+      if (mnt->uid_mappings_len || mnt->gid_mappings_len || get_idmapped_option (mnt, &recursive))
+        return true;
+    }
+
+  return false;
+}
+
 static int
 open_mount_type (const char *type, int *out_fd, libcrun_error_t *err)
 {
@@ -6390,7 +6407,7 @@ open_mount_type (const char *type, int *out_fd, libcrun_error_t *err)
 }
 
 static int
-maybe_get_idmapped_mount (libcrun_container_t *container, runtime_spec_schema_config_schema *def, runtime_spec_schema_defs_mount *mnt, pid_t pid, int *out_fd, bool *has_mappings_out, libcrun_error_t *err)
+maybe_get_idmapped_mount (libcrun_container_t *container, runtime_spec_schema_config_schema *def, runtime_spec_schema_defs_mount *mnt, pid_t pid, int userns_fd, int *out_fd, bool *has_mappings_out, libcrun_error_t *err)
 {
   cleanup_close int newfs_fd = -1;
   cleanup_pid pid_t created_pid = -1;
@@ -6439,9 +6456,13 @@ maybe_get_idmapped_mount (libcrun_container_t *container, runtime_spec_schema_co
   if (created_pid > 0)
     pid = created_pid;
 
-  fd = libcrun_open_proc_pid_file (container, pid, "ns/user", O_RDONLY, err);
-  if (UNLIKELY (fd < 0))
-    return fd;
+  if (created_pid > 0 || userns_fd < 0)
+    {
+      fd = libcrun_open_proc_pid_file (container, pid, "ns/user", O_RDONLY, err);
+      if (UNLIKELY (fd < 0))
+        return fd;
+      userns_fd = fd;
+    }
 
   if (is_bind_mount (mnt, &recursive_bind_mount, &nofollow))
     {
@@ -6457,7 +6478,7 @@ maybe_get_idmapped_mount (libcrun_container_t *container, runtime_spec_schema_co
     }
 
   attr.attr_set = MOUNT_ATTR_IDMAP;
-  attr.userns_fd = fd;
+  attr.userns_fd = userns_fd;
 
   ret = syscall_mount_setattr (newfs_fd, "", AT_EMPTY_PATH | (recursive ? AT_RECURSIVE : 0), &attr);
   if (UNLIKELY (ret < 0))
@@ -6654,7 +6675,7 @@ enter_mountns_with_propagation (libcrun_container_t *container, unsigned long pr
 }
 
 static int
-prepare_and_send_mount_mounts (libcrun_container_t *container, pid_t pid, int sync_socket_host, libcrun_error_t *err)
+prepare_and_send_mount_mounts (libcrun_container_t *container, pid_t pid, int userns_fd, int sync_socket_host, libcrun_error_t *err)
 {
   runtime_spec_schema_config_schema *def = container->container_def;
   cleanup_close_map struct libcrun_fd_map *mount_fds = NULL;
@@ -6689,7 +6710,7 @@ prepare_and_send_mount_mounts (libcrun_container_t *container, pid_t pid, int sy
       bool has_mappings = false;
       int mount_fd = -1;
 
-      ret = maybe_get_idmapped_mount (container, def, def->mounts[i], pid, &mount_fd, &has_mappings, err);
+      ret = maybe_get_idmapped_mount (container, def, def->mounts[i], pid, userns_fd, &mount_fd, &has_mappings, err);
       if (UNLIKELY (ret < 0))
         goto restore_mountns;
 
@@ -6901,13 +6922,25 @@ prepare_and_send_needed_dev_mounts (libcrun_container_t *container, int sync_soc
 static int
 prepare_and_send_mounts (libcrun_container_t *container, pid_t pid, int sync_socket_host, libcrun_error_t *err)
 {
+  cleanup_close int userns_fd = -1;
   int ret;
 
   ret = expect_success_from_sync_socket (sync_socket_host, err);
   if (UNLIKELY (ret < 0))
     return ret;
 
-  ret = prepare_and_send_mount_mounts (container, pid, sync_socket_host, err);
+  if (has_idmapped_mounts (container->container_def))
+    {
+      userns_fd = receive_fd_from_socket (sync_socket_host, err);
+      if (UNLIKELY (userns_fd < 0))
+        return userns_fd;
+
+      ret = fcntl (userns_fd, F_SETFD, FD_CLOEXEC);
+      if (UNLIKELY (ret < 0))
+        return crun_make_error (err, errno, "fcntl user namespace FD_CLOEXEC");
+    }
+
+  ret = prepare_and_send_mount_mounts (container, pid, userns_fd, sync_socket_host, err);
   if (UNLIKELY (ret < 0))
     return ret;
 
@@ -7159,6 +7192,7 @@ init_container (libcrun_container_t *container, int sync_socket_container, struc
   runtime_spec_schema_config_schema *def = container->container_def;
   struct libcrun_fd_map *mount_fds = get_fd_map (container);
   cleanup_close int timens_offsets_fd = -1;
+  cleanup_close int userns_fd = -1;
   bool delayed_pidns_fork = false;
   pid_t pid_container = 0;
   size_t i;
@@ -7433,9 +7467,24 @@ init_container (libcrun_container_t *container, int sync_socket_container, struc
 
   get_private_data (container)->delayed_pidns_fork = delayed_pidns_fork;
 
+  if (has_idmapped_mounts (def))
+    {
+      userns_fd = libcrun_open_proc_file (container, "self/ns/user", O_RDONLY | O_CLOEXEC, err);
+      if (UNLIKELY (userns_fd < 0))
+        return userns_fd;
+    }
+
   ret = send_success_to_sync_socket (sync_socket_container, err);
   if (UNLIKELY (ret < 0))
     return ret;
+
+  if (userns_fd >= 0)
+    {
+      ret = send_fd_to_socket (sync_socket_container, userns_fd, err);
+      if (UNLIKELY (ret < 0))
+        return ret;
+      close_and_reset (&userns_fd);
+    }
 
   /* Receive the mounts sent by `prepare_and_send_mounts`.  */
   ret = receive_mounts (get_fd_map (container), sync_socket_container, err);
@@ -9368,7 +9417,7 @@ libcrun_make_runtime_mounts (libcrun_container_t *container, libcrun_container_s
       bool nofollow = false;
 
       /* Do not check whether the pid is valid or not.  run_in_container_namespace will validate it.  */
-      ret = maybe_get_idmapped_mount (container, def, mounts[i], pid, &(fds->fds[i]), NULL, err);
+      ret = maybe_get_idmapped_mount (container, def, mounts[i], pid, -1, &(fds->fds[i]), NULL, err);
       if (UNLIKELY (ret < 0))
         return ret;
 
