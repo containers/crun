@@ -15,6 +15,7 @@
 # You should have received a copy of the GNU General Public License
 # along with crun.  If not, see <http://www.gnu.org/licenses/>.
 
+import ctypes
 import json
 import os
 import re
@@ -895,6 +896,58 @@ def test_exec_oom_score_adj():
             run_crun_command(["delete", "-f", cid])
         shutil.rmtree(tempdir)
 
+def test_exec_created_userns_no_cap_sys_ptrace():
+    """Run crun as root without CAP_SYS_PTRACE, in a user namespace where the
+    container root is mapped to a different host user, so that the init
+    changes its credentials.  Creating a container with an idmapped mount
+    and executing a process in it before it is started both require access
+    to /proc files of the init."""
+    if is_rootless():
+        return (77, "requires root privileges")
+
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def drop_cap_sys_ptrace():
+        PR_CAPBSET_DROP = 24
+        CAP_SYS_PTRACE = 19
+        if libc.prctl(PR_CAPBSET_DROP, CAP_SYS_PTRACE, 0, 0, 0) < 0:
+            raise OSError(ctypes.get_errno(), "prctl (PR_CAPBSET_DROP)")
+
+    conf = base_config()
+    conf['process']['args'] = ['/init', 'pause']
+    add_all_namespaces(conf, userns=True)
+    mapping = [{"containerID": 0, "hostID": 1, "size": 10}]
+    conf['linux']['uidMappings'] = mapping
+    conf['linux']['gidMappings'] = mapping
+
+    source_dir = tempfile.mkdtemp(dir=get_tests_root())
+    cid = None
+    try:
+        if subprocess.call([get_init_path(), "check-feature", "idmapped-mounts", source_dir]) == 0:
+            conf['mounts'].append({"destination": "/foo", "type": "bind", "source": source_dir,
+                                   "options": ["bind", "ro", "idmap"]})
+
+        with tempfile.TemporaryFile() as out:
+            proc, id_container = run_and_get_output(conf, command='create', chown_rootfs_to=1, use_popen=True,
+                                                    stdin_dev_null=True, stdout=out, preexec_fn=drop_cap_sys_ptrace)
+            if proc.wait(timeout=30) != 0:
+                out.seek(0)
+                logger.info("create failed: %s", out.read().decode('utf-8', errors='ignore'))
+                return -1
+            cid = id_container
+
+        args = [get_crun_path(), "--root", get_tests_root_status(), "exec", cid, "/init", "true"]
+        subprocess.check_output(args, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                close_fds=False, preexec_fn=drop_cap_sys_ptrace)
+    except subprocess.CalledProcessError as e:
+        logger.info("command failed: %s", e.output.decode('utf-8', errors='ignore') if e.output else e)
+        return -1
+    finally:
+        if cid is not None:
+            run_crun_command(["delete", "-f", cid])
+        shutil.rmtree(source_dir)
+    return 0
+
 all_tests = {
     "exec" : test_exec,
     "exec-not-exists" : test_exec_not_exists,
@@ -922,6 +975,7 @@ all_tests = {
     "exec-exit-code" : test_exec_exit_code,
     "exec-dev-null-reopened" : test_exec_dev_null_reopened,
     "exec-oom-score-adj" : test_exec_oom_score_adj,
+    "exec-created-userns-no-cap-sys-ptrace" : test_exec_created_userns_no_cap_sys_ptrace,
 }
 
 if __name__ == "__main__":

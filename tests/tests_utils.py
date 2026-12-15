@@ -332,7 +332,8 @@ def run_and_get_output(config, detach=False, preserve_fds=None, pid_file=None,
                        command='run', env=None, use_popen=False, hide_stderr=False, cgroup_manager=None,
                        all_dev_null=False, stdin_dev_null=False, id_container=None, relative_config_path=None,
                        chown_rootfs_to=None, callback_prepare_rootfs=None, debug=False,
-                       bundle_via_symlink=False, console_socket=None, stdin=None, stdout=None):
+                       bundle_via_symlink=False, console_socket=None, stdin=None, stdout=None,
+                       preexec_fn=None):
 
     # Some tests require that the container user, which might not be the
     # same user as the person running the tests, is able to resolve the full path
@@ -432,10 +433,10 @@ def run_and_get_output(config, detach=False, preserve_fds=None, pid_file=None,
                                 umask=default_umask,
                                 stdout=stdout,
                                 stderr=stderr, stdin=stdin, env=env,
-                                close_fds=False), id_container
+                                close_fds=False, preexec_fn=preexec_fn), id_container
     else:
         try:
-            return subprocess.check_output(args, cwd=run_cwd, stdin=stdin, stderr=stderr, env=env, close_fds=False, umask=default_umask).decode(), id_container
+            return subprocess.check_output(args, cwd=run_cwd, stdin=stdin, stderr=stderr, env=env, close_fds=False, umask=default_umask, preexec_fn=preexec_fn).decode(), id_container
         except subprocess.CalledProcessError as e:
             logger.error("Command failed: %s", ' '.join(args))
             logger.error("Working directory: %s", run_cwd)
