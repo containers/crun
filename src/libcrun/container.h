@@ -108,6 +108,11 @@ struct libcrun_container_s
   void *private_data;
   void (*cleanup_private_data) (void *private_data);
   struct libcrun_context_s *context;
+
+  /* Inherited fds kept open until the mounts are set up, since the
+     configuration can refer to them as /proc/self/fd/N or /dev/fd/N.  */
+  int *config_fds;
+  size_t config_fds_len;
 };
 
 struct libcrun_container_status_s;

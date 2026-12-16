@@ -549,6 +549,7 @@ libcrun_container_free (libcrun_container_t *ctr)
   if (ctr->proc_fd >= 0)
     close (ctr->proc_fd);
 
+  free (ctr->config_fds);
   free (ctr->config_file_content);
   free (ctr->config_file);
   free (ctr);
@@ -1373,6 +1374,19 @@ delayed_pidns_fork_cb (void *data, libcrun_error_t *err)
   return do_delayed_pidns_fork (d->sync_socket, d->own_pid, err);
 }
 
+static void
+close_config_fds (libcrun_container_t *container)
+{
+  size_t i;
+
+  for (i = 0; i < container->config_fds_len; i++)
+    close (container->config_fds[i]);
+
+  free (container->config_fds);
+  container->config_fds = NULL;
+  container->config_fds_len = 0;
+}
+
 static int
 container_init_setup (void *args, pid_t *own_pid, char *notify_socket,
                       int sync_socket, char **exec_path, libcrun_error_t *err)
@@ -1436,6 +1450,8 @@ container_init_setup (void *args, pid_t *own_pid, char *notify_socket,
   ret = libcrun_set_mounts (entrypoint_args, container, rootfs, send_sync_cb, &sync_socket, err);
   if (UNLIKELY (ret < 0))
     return ret;
+
+  close_config_fds (container);
 
   /* The createContainer hooks MUST run after the mounts are set up but before
      the pivot_root.  When these hooks are present can_use_open_tree_namespace()
@@ -3091,6 +3107,10 @@ libcrun_container_run_internal (libcrun_container_t *container, libcrun_context_
   const char *seccomp_bpf_data = find_annotation (container, "run.oci.seccomp_bpf_data");
   int cgroup_mode;
 
+  ret = get_inherited_fds (context->preserve_fds + 3, &container->config_fds, &container->config_fds_len, err);
+  if (UNLIKELY (ret < 0))
+    return ret;
+
   if (! context->force_no_cgroup)
     {
       cgroup_mode = libcrun_get_cgroup_mode (err);
@@ -3341,6 +3361,8 @@ libcrun_container_run_internal (libcrun_container_t *container, libcrun_context_
       crun_make_error (err, errno, "close sync_socket failed");
       goto fail;
     }
+
+  close_config_fds (container);
 
   libcrun_debug ("Writing container status");
   ret = write_container_status (container, context, pid, cgroup_status, rootfs_mount_id, err);
