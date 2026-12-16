@@ -270,6 +270,71 @@ def test_mount_bind_source_in_rootfs():
         return -1
     return 0
 
+def test_mount_bind_source_proc_self_fd():
+    # A bind mount source can be an inherited fd, named as /proc/self/fd/N,
+    # without --preserve-fds.  It is closed once the mounts are done, as
+    # are the inherited fds that the configuration does not refer to.
+    if is_rootless():
+        return (77, "requires root privileges")
+    # Without a user namespace the source is cloned with open_tree(2) before
+    # the mount namespace is unshared, which needs mount_setattr(2) to set
+    # the propagation.  Otherwise it is mounted with mount(2) from the new
+    # mount namespace, where the kernel rejects a source that belongs to
+    # another one.
+    if not is_mount_setattr_available():
+        return (77, "requires mount_setattr")
+
+    srcdir = tempfile.mkdtemp(dir=get_tests_root())
+    marker = os.path.join(srcdir, "marker")
+    with open(marker, "w") as f:
+        f.write("marker-content")
+
+    fds = []
+    cid = None
+    try:
+        fds.append(os.open(marker, os.O_RDONLY))
+        src_fd = os.open(srcdir, os.O_PATH | os.O_DIRECTORY)
+        fds.append(src_fd)
+        fds.append(os.open(marker, os.O_RDONLY))
+        for fd in fds:
+            os.set_inheritable(fd, True)
+
+        conf = base_config()
+        conf['process']['args'] = ['/init', 'cat', '/mnt/marker']
+        add_all_namespaces(conf)
+        conf['mounts'].append({"destination": "/mnt", "type": "bind",
+                               "source": "/proc/self/fd/%d" % src_fd,
+                               "options": ["bind", "ro"]})
+
+        proc, cid = run_and_get_output(conf, hide_stderr=True, command='create', use_popen=True)
+        if wait_for_state(cid, 'created') is None:
+            sys.stderr.write("# container %s was not created\n" % cid)
+            return -1
+
+        pid = json.loads(run_crun_command(['state', cid]))['pid']
+        fd_dir = "/proc/%d/fd" % pid
+        for name in os.listdir(fd_dir):
+            try:
+                target = os.readlink(os.path.join(fd_dir, name))
+            except FileNotFoundError:
+                continue
+            if target.startswith(srcdir):
+                sys.stderr.write("# fd %s -> %s is open in the created container\n" % (name, target))
+                return -1
+
+        run_crun_command(["start", cid])
+        out, _ = proc.communicate()
+        if "marker-content" not in str(out):
+            sys.stderr.write("# unexpected output: %s\n" % out)
+            return -1
+    finally:
+        for fd in fds:
+            os.close(fd)
+        if cid is not None:
+            run_crun_command(["delete", "-f", cid])
+        shutil.rmtree(srcdir)
+    return 0
+
 def test_mount_tmpfs_to_rootfs():
     # tmpcopyup on "/" is rejected: after pivot_root is moved before mounts,
     # there is no original rootfs content to copy from.
@@ -2068,6 +2133,7 @@ all_tests = {
     "mount-dev" : test_mount_dev,
     "mount-bind-to-rootfs": test_mount_bind_to_rootfs,
     "mount-bind-source-in-rootfs": test_mount_bind_source_in_rootfs,
+    "mount-bind-source-proc-self-fd": test_mount_bind_source_proc_self_fd,
     "mount-tmpfs-to-rootfs": test_mount_tmpfs_to_rootfs,
     "mount-nodev" : test_mount_nodev,
     "mount-path-with-multiple-slashes" : test_mount_path_with_multiple_slashes,
