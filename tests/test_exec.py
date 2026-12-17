@@ -19,6 +19,7 @@ import ctypes
 import json
 import os
 import re
+import resource
 import shutil
 import subprocess
 import tempfile
@@ -416,6 +417,71 @@ def test_exec_inherit_no_new_privs():
         if proc_status["NoNewPrivs"] != "0":
             logger.info("explicit noNewPrivileges=false is ignored: %s", proc_status["NoNewPrivs"])
             return -1
+    finally:
+        if cid is not None:
+            run_crun_command(["delete", "-f", cid])
+        shutil.rmtree(tempdir)
+    return 0
+
+def test_exec_inherit_rlimits():
+    """The exec process inherits the rlimits from the container config"""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard == resource.RLIM_INFINITY or hard < 16:
+        return (77, "unsuitable RLIMIT_NOFILE hard limit")
+
+    def nofile(args, lower_hard=None):
+        def lower():
+            resource.setrlimit(resource.RLIMIT_NOFILE, (min(soft, lower_hard), lower_hard))
+        cmd = [get_crun_path(), "--root", get_tests_root_status()] + args
+        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL,
+                                      preexec_fn=lower if lower_hard else None).decode()
+        for line in out.split("\n"):
+            if line.startswith("Max open files"):
+                return line.split()[3:5]
+        return None
+
+    conf = base_config()
+    conf['process']['args'] = ['/init', 'pause']
+    conf['process']['rlimits'] = [{"type": "RLIMIT_NOFILE", "soft": hard - 1, "hard": hard - 1}]
+    add_all_namespaces(conf)
+    cid = None
+    tempdir = tempfile.mkdtemp()
+    try:
+        _, cid = run_and_get_output(conf, hide_stderr=True, command='run', detach=True)
+        exec_args = ["exec", cid, "/init", "cat", "/proc/self/limits"]
+
+        got = nofile(exec_args)
+        want = [str(hard - 1), str(hard - 1)]
+        if got != want:
+            logger.info("rlimits are not inherited: got %s, want %s", got, want)
+            return -1
+
+        # A caller whose hard limit is lower than the one of the container
+        # can not raise it, unless it is privileged.
+        got = nofile(exec_args, lower_hard=hard - 2)
+        if not is_rootless():
+            want = [str(hard - 1), str(hard - 1)]
+        else:
+            want = [str(hard - 2), str(hard - 2)]
+        if got != want:
+            logger.info("exec with a lower hard limit: got %s, want %s", got, want)
+            return -1
+
+        # Explicit rlimits in the process file are used as is.
+        process_file = os.path.join(tempdir, "process.json")
+        with open(process_file, "w") as f:
+            json.dump({
+                "args": ["/init", "cat", "/proc/self/limits"],
+                "cwd": "/",
+                "rlimits": [{"type": "RLIMIT_NOFILE", "soft": hard - 1, "hard": hard - 1}]
+            }, f)
+        if is_rootless():
+            try:
+                nofile(["exec", "--process", process_file, cid], lower_hard=hard - 2)
+                logger.info("explicit rlimits above the hard limit are not rejected")
+                return -1
+            except subprocess.CalledProcessError:
+                pass
     finally:
         if cid is not None:
             run_crun_command(["delete", "-f", cid])
@@ -959,6 +1025,7 @@ all_tests = {
     "exec-set-user-with-uid-gid" : test_exec_set_user,
     "exec_add_no_new_privileges" : test_exec_no_new_privs,
     "exec_inherit_no_new_privileges" : test_exec_inherit_no_new_privs,
+    "exec-inherit-rlimits" : test_exec_inherit_rlimits,
     "exec_write_pid_file" : test_exec_write_pid_file,
     "exec_populate_home_env_from_process_uid" : test_exec_populate_home_env_from_process_uid,
     "exec-test-uid-tty": test_uid_tty,
