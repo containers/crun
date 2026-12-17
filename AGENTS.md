@@ -17,7 +17,9 @@
 ## Commit Authorship
 
 - Keep the original author (do not change git config)
-- Add agent signature at the end of commit messages.
+- Do not add an agent signature or trailer (such as `Co-Authored-By:` or
+  `Assisted-by:`) to commit messages, nor a "Generated with ..." or similar
+  line to pull request descriptions.
 
 ## Adding New Files
 
