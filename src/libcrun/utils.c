@@ -2134,6 +2134,56 @@ mark_or_close_fds_ge_than (libcrun_container_t *container, int n, bool close_now
   return 0;
 }
 
+/* Get the list of the fds >= n inherited from the caller, so the ones opened
+   with O_CLOEXEC are skipped.  */
+int
+get_inherited_fds (int n, int **fds, size_t *len, libcrun_error_t *err)
+{
+  cleanup_close int cfd = -1;
+  cleanup_dir DIR *dir = NULL;
+  struct dirent *next;
+  int flags;
+  int ret;
+  int fd;
+
+  cfd = libcrun_open_proc_file (NULL, "self/fd", O_DIRECTORY | O_RDONLY, err);
+  if (UNLIKELY (cfd < 0))
+    return cfd;
+
+  ret = check_proc_super_magic (cfd, "self/fd", err);
+  if (UNLIKELY (ret < 0))
+    return ret;
+
+  dir = fdopendir (cfd);
+  if (UNLIKELY (dir == NULL))
+    return crun_make_error (err, errno, "fdopendir `self/fd`");
+
+  /* Now it is owned by dir.  */
+  cfd = -1;
+
+  fd = dirfd (dir);
+  for (next = readdir (dir); next; next = readdir (dir))
+    {
+      int val;
+
+      if (next->d_name[0] == '.')
+        continue;
+
+      val = strtol (next->d_name, NULL, 10);
+      if (val < n || val == fd)
+        continue;
+
+      flags = fcntl (val, F_GETFD);
+      if (flags < 0 || (flags & FD_CLOEXEC))
+        continue;
+
+      *fds = xrealloc (*fds, (*len + 1) * sizeof (int));
+      (*fds)[(*len)++] = val;
+    }
+
+  return 0;
+}
+
 void
 get_current_timestamp (char *out, size_t len)
 {

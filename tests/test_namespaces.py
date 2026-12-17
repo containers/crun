@@ -485,6 +485,31 @@ def test_namespace_path_sharing():
         return 0
 
 
+def test_namespace_path_proc_self_fd():
+    """Test joining a namespace passed as an inherited fd, /proc/self/fd/N."""
+    if is_rootless():
+        return (77, "requires root privileges")
+
+    conf = base_config()
+    add_all_namespaces(conf)
+    conf['process']['args'] = ['/init', 'readlink', '/proc/self/ns/net']
+
+    ns_fd = os.open("/proc/self/ns/net", os.O_RDONLY)
+    try:
+        os.set_inheritable(ns_fd, True)
+        for ns in conf['linux']['namespaces']:
+            if ns['type'] == 'network':
+                ns['path'] = '/proc/self/fd/%d' % ns_fd
+        out, _ = run_and_get_output(conf, hide_stderr=True)
+    finally:
+        os.close(ns_fd)
+
+    if os.readlink("/proc/self/ns/net") not in out:
+        logger.info("unexpected output: %s", out)
+        return -1
+    return 0
+
+
 def test_hostname_without_uts_namespace():
     """Test that setting hostname without UTS namespace fails."""
 
@@ -597,6 +622,7 @@ all_tests = {
     "setgroups-deny": test_setgroups_deny,
     "multiple-uid-mappings": test_multiple_uid_mappings,
     "namespace-path-sharing": test_namespace_path_sharing,
+    "namespace-path-proc-self-fd": test_namespace_path_proc_self_fd,
     "hostname-without-uts": test_hostname_without_uts_namespace,
     "domainname-with-uts": test_domainname_with_uts_namespace,
     "join-namespaces-mount-without-type": test_join_namespaces_mount_without_type,

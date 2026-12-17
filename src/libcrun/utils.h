@@ -367,6 +367,8 @@ int run_process_with_stdin_timeout_envp (char *path, char **args, const char *cw
 
 int mark_or_close_fds_ge_than (libcrun_container_t *container, int n, bool close_now, libcrun_error_t *err);
 
+int get_inherited_fds (int n, int **fds, size_t *len, libcrun_error_t *err);
+
 void get_current_timestamp (char *out, size_t len);
 
 int set_blocking_fd (int fd, bool blocking, libcrun_error_t *err);
