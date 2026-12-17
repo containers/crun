@@ -1235,6 +1235,10 @@ setup_terminal (struct container_entrypoint_s *entrypoint_args, libcrun_containe
     }
   else if (entrypoint_args->has_terminal_socket_pair && console_socketpair >= 0)
     {
+      ret = libcrun_clear_onlcr (terminal_fd, err);
+      if (UNLIKELY (ret < 0))
+        return ret;
+
       ret = send_fd_to_socket (console_socketpair, terminal_fd, err);
       if (UNLIKELY (ret < 0))
         return ret;
@@ -3053,10 +3057,6 @@ terminal_setup (runtime_spec_schema_config_schema *def, libcrun_context_t *conte
       *terminal_fd = receive_fd_from_socket (socket_pair_0, err);
       if (UNLIKELY (*terminal_fd < 0))
         return -1;
-
-      ret = libcrun_clear_onlcr (*terminal_fd, err);
-      if (UNLIKELY (ret < 0))
-        return ret;
 
       ret = libcrun_set_raw (0, orig_terminal, err);
       if (UNLIKELY (ret < 0))
