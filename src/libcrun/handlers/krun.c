@@ -975,7 +975,7 @@ libkrun_configure_container (void *cookie, enum handler_configure_phase phase,
   if (kconf->handle_awsnitro != NULL)
     create_awsnitro = ! spec_has_device (def, "/dev/nitro_enclaves");
 
-  devfd = safe_openat (rootfsfd, rootfs, "dev", O_PATH | O_DIRECTORY | O_CLOEXEC, 0, err);
+  devfd = safe_openat (rootfsfd, rootfs, "dev", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0, err);
   if (UNLIKELY (devfd < 0))
     return devfd;
 
