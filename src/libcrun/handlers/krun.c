@@ -322,8 +322,9 @@ libkrun_configure_vm (uint32_t ctx_id, void *handle, struct krun_config *kconf, 
   int32_t (*krun_add_net_unixstream) (uint32_t ctx_id, const char *c_path, int fd, uint8_t *const c_mac, uint32_t features, uint32_t flags);
   int32_t (*krun_add_net_tap) (uint32_t ctx_id, const char *c_tap_name, const uint8_t *c_mac, uint32_t features, uint32_t flags);
   int32_t (*krun_set_gpu_options) (uint32_t ctx_id, uint32_t virgl_flags);
+  int32_t (*krun_set_gpu_options2) (uint32_t ctx_id, uint32_t virgl_flags, uint64_t shm_size);
   int32_t (*krun_set_gpu_render_server_fd) (uint32_t ctx_id, int fd);
-  int cpus, ram_mib, nested_virt, ret;
+  int cpus, ram_mib, nested_virt, gpu_shm_mib, ret;
   cpu_set_t set;
 
   /* We let the OCI set the number of vCPUs for the VM, since cgroups CPU restrictions still apply. */
@@ -404,11 +405,23 @@ libkrun_configure_vm (uint32_t ctx_id, void *handle, struct krun_config *kconf, 
 
   if (kconf->gpu_flags > 0)
     {
-      krun_set_gpu_options = dlsym (kconf->handle, "krun_set_gpu_options");
-      if (krun_set_gpu_options == NULL)
-        return crun_make_error (err, 0, "gpu requested but the version of libkrun in this system does not support it");
+      gpu_shm_mib = libkrun_parse_resource_configuration (kconf->config_tree, container, "krun.gpu_shm_mib", "gpu_shm_mib", false);
+      if (gpu_shm_mib > 0)
+        {
+          krun_set_gpu_options2 = dlsym (kconf->handle, "krun_set_gpu_options2");
+          if (krun_set_gpu_options2 == NULL)
+            return crun_make_error (err, 0, "krun.gpu_shm_mib requested but the version of libkrun in this system does not support it");
 
-      ret = krun_set_gpu_options (kconf->ctx_id, kconf->gpu_flags);
+          ret = krun_set_gpu_options2 (kconf->ctx_id, kconf->gpu_flags, (uint64_t) gpu_shm_mib * 1024 * 1024);
+        }
+      else
+        {
+          krun_set_gpu_options = dlsym (kconf->handle, "krun_set_gpu_options");
+          if (krun_set_gpu_options == NULL)
+            return crun_make_error (err, 0, "gpu requested but the version of libkrun in this system does not support it");
+
+          ret = krun_set_gpu_options (kconf->ctx_id, kconf->gpu_flags);
+        }
       if (UNLIKELY (ret < 0))
         return crun_make_error (err, -ret, "gpu requested but could not configure virtio gpu device");
 
