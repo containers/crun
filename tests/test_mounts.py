@@ -1496,6 +1496,28 @@ def test_bind_mount_flags():
     return 0
 
 
+def test_bind_mount_clear_locked_flag():
+    """In a user namespace, the nosuid flag of /proc is locked: clearing it
+    must fail instead of being silently ignored."""
+    if not is_rootless():
+        return (77, "requires a user namespace")
+    if not os.statvfs("/proc").f_flag & os.ST_NOSUID:
+        return (77, "/proc is not nosuid")
+    conf = base_config()
+    add_all_namespaces(conf, userns=True)
+    conf['process']['args'] = ['/init', 'true']
+    conf['mounts'].append({"destination": "/foo", "type": "bind", "source": "/proc", "options": ["rbind", "suid"]})
+    try:
+        run_and_get_output(conf)
+    except subprocess.CalledProcessError as e:
+        if b"cannot clear locked mount flags" in e.output:
+            return 0
+        logger.info("unexpected error: %s", e.output)
+        return -1
+    logger.info("clearing the locked nosuid flag of /proc did not fail")
+    return -1
+
+
 def test_idmapped_mounts_without_userns():
     if is_rootless():
         return (77, "requires root privileges")
@@ -2283,6 +2305,7 @@ all_tests = {
     "mount-idmapped-mounts" : test_idmapped_mounts,
     "mount-idmapped-mounts-without-userns" : test_idmapped_mounts_without_userns,
     "mount-bind-flags" : test_bind_mount_flags,
+    "mount-bind-clear-locked-flag" : test_bind_mount_clear_locked_flag,
     "mount-idmapped-mounts-symlink" : test_userns_bind_mount_symlink,
     "mount-linux-readonly-should-inherit-flags": test_mount_readonly_should_inherit_options_from_parent,
     "proc-linux-readonly-should-inherit-flags": test_proc_readonly_should_inherit_options_from_parent,
