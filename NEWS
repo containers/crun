@@ -1,3 +1,48 @@
+* crun-1.32
+
+- CVE-2026-133553: do not look up the destination of a mount by name
+  after mounting it.  With tmpcopyup, a container sharing a volume with
+  the one being created could make crun copy the image files to a
+  different location, e.g. over host files.  The same is fixed for the
+  recursive mount options (rro, rnosuid, ...), which could be applied
+  to a different mount, and for the notify socket mount.
+- linux: do not follow a /dev symlink in the rootfs.
+- linux: do not apply the recursive mount options with copy-symlink.
+- linux: implement process.cpuAffinity.
+- linux: do not create a PID namespace that was not requested.
+- linux: keep the init dumpable without CAP_SYS_PTRACE.
+- linux: do not use a mount label for cgroup mounts, and fix the
+  SELinux label of mqueue with the new mount API.
+- linux: support kernels without mount_setattr (before 5.12): bind
+  mounts, devices and /sys with a user namespace, dest-nofollow; retry
+  the tmpfs for masked paths with nr_inodes=2.
+- scheduler: add support for SCHED_EXT.
+- exec: inherit noNewPrivileges from the container configuration, do
+  not fail if the container rlimits can not be set, and send the pid
+  to the seccomp listener over a socketpair.
+- run, exec: clear ONLCR before the process can write to the terminal,
+  and keep OPOST on the caller's terminal in raw mode.
+- run, create: keep the inherited fds named by the configuration open
+  until the container is set up.
+- update: add the --add-device and --remove-device options; the device
+  list can be updated also with the systemd cgroup manager.
+- ebpf: use a device filter that reads its rules from a map, with a
+  smaller table before Linux 5.15.
+- cgroup-systemd: pass a device path to IODeviceWeight, remove the
+  pinned eBPF program on failure, and find a scope that is directly
+  under the root cgroup.
+- cgroup v1: fix rootless containers, a NULL dereference and a crash
+  with the systemd cgroup manager, and honor the ro option of a cgroup
+  mount.
+- criu: resolve the bind mounts in the running container, and make
+  criu_set_lsm_mount_context optional.
+- utils: open /etc/passwd for HOME through safe_openat, and do not hang
+  if it is a FIFO.
+- container: reject a negative hook timeout.
+- krun: look up virgl_render_server in known paths.
+- Fix build without STATX_MNT_ID and without linux/ioprio.h.
+- rpm: verify source signatures with openpgpverify.
+
 * crun-1.31
 
 - CVE-2026-115520: refuse CRIU external mount keys that CRIU cannot
