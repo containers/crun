@@ -16,7 +16,6 @@
 # along with crun.  If not, see <http://www.gnu.org/licenses/>.
 
 import sys
-import errno
 import copy
 import ctypes
 import errno
