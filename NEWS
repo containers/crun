@@ -18,7 +18,7 @@
   the tmpfs for masked paths with nr_inodes=2.
 - scheduler: add support for SCHED_EXT.
 - exec: inherit noNewPrivileges from the container configuration, do
-  not fail if the container rlimits can not be set, and send the pid
+  not fail if the container rlimits cannot be set, and send the pid
   to the seccomp listener over a socketpair.
 - run, exec: clear ONLCR before the process can write to the terminal,
   and keep OPOST on the caller's terminal in raw mode.
