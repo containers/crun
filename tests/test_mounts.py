@@ -18,6 +18,9 @@
 import sys
 import errno
 import copy
+import ctypes
+import errno
+import threading
 import functools
 import importlib.util
 import socket
@@ -352,6 +355,104 @@ def test_mount_tmpfs_to_rootfs():
     except Exception as e:
         return 0
 
+def test_mount_tmpfs_tmpcopyup():
+    """Verify tmpcopyup copies the content of the mount point to the new tmpfs."""
+    def prepare_rootfs(rootfs):
+        path = os.path.join(rootfs, "test-tmpcopyup", "dir")
+        os.makedirs(path)
+        with open(os.path.join(path, "file"), "w") as f:
+            f.write("copied-up")
+
+    for userns in [True, False]:
+        for options in [["tmpcopyup"], ["tmpcopyup", "ro"]]:
+            conf = base_config()
+            conf['process']['args'] = ['/init', 'cat', '/test-tmpcopyup/dir/file']
+            add_all_namespaces(conf, userns=userns)
+            conf['mounts'].append({"destination": "/test-tmpcopyup", "type": "tmpfs", "source": "tmpfs", "options": options})
+            out, _ = run_and_get_output(conf, hide_stderr=True, callback_prepare_rootfs=prepare_rootfs)
+            if "copied-up" not in out:
+                logger.info("tmpcopyup test failed with options %s, userns=%s: expected 'copied-up'", options, userns)
+                logger.info("actual output: %s", out)
+                return -1
+    return 0
+
+def tmpcopyup_redirect_check(options):
+    """Return 0 if tmpcopyup never copied outside of the new mount, -1 otherwise."""
+    host = tempfile.mkdtemp(dir=get_tests_root())
+    good = os.path.join(host, "good")
+    evil = os.path.join(host, "evil")
+    link = os.path.join(host, "link")
+    tmp_link = os.path.join(host, "tmp-link")
+
+    os.makedirs(good)
+    os.makedirs(evil)
+    with open(os.path.join(good, "marker"), "w") as f:
+        f.write("copied-up")
+    os.symlink("good", link)
+
+    stop = threading.Event()
+
+    def flip():
+        target = "evil"
+        while not stop.is_set():
+            os.symlink(target, tmp_link)
+            os.replace(tmp_link, link)
+            target = "good" if target == "evil" else "evil"
+
+    conf = base_config()
+    conf['process']['args'] = ['/init', 'true']
+    add_all_namespaces(conf)
+    conf['mounts'].append({"destination": "/shared", "type": "bind", "source": host, "options": ["rbind", "rw"]})
+    conf['mounts'].append({"destination": "/shared/link", "type": "tmpfs", "source": "tmpfs", "options": options})
+
+    succeeded = 0
+    last_error = None
+    thread = threading.Thread(target=flip)
+    thread.start()
+    try:
+        for _ in range(50):
+            try:
+                run_and_get_output(conf, hide_stderr=True)
+                succeeded += 1
+            except Exception as e:
+                last_error = e
+            if os.path.exists(os.path.join(evil, "marker")):
+                logger.info("tmpcopyup with options %s copied into a directory other than the new mount", options)
+                return -1
+        if succeeded == 0:
+            logger.info("no container could be created with options %s: %s", options, last_error)
+            return -1
+        return 0
+    finally:
+        stop.set()
+        thread.join()
+        shutil.rmtree(host, ignore_errors=True)
+
+def test_mount_tmpcopyup_no_redirect():
+    """Verify tmpcopyup does not copy into the directory a swapped symlink leads to after the mount."""
+    # The comma in the mpol value makes fsconfig(2) fail, so that mount(2) is used.
+    mpol = "mpol=interleave:0,0"
+
+    variants = [["tmpcopyup"], ["tmpcopyup", "ro"]]
+
+    # A kernel without NUMA support rejects mpol.  mount(8) must not use
+    # fsconfig(2) either.
+    env = dict(os.environ, LIBMOUNT_FORCE_MOUNT2="always")
+    probe = tempfile.mkdtemp(dir=get_tests_root())
+    try:
+        if subprocess.call(["unshare", "-m", "mount", "-t", "tmpfs", "-o", mpol, "tmpfs", probe],
+                           env=env, stderr=subprocess.DEVNULL) == 0:
+            variants += [["tmpcopyup", mpol], ["tmpcopyup", "ro", mpol]]
+        else:
+            logger.info("cannot mount a tmpfs with %s, not testing the mount(2) fallback", mpol)
+    finally:
+        os.rmdir(probe)
+
+    for options in variants:
+        if tmpcopyup_redirect_check(options) != 0:
+            return -1
+    return 0
+
 def test_ro_cgroup():
     for cgroupns in [True, False]:
         for netns in [True, False]:
@@ -535,6 +636,45 @@ def test_mount_rro():
         if a is None or "ro" not in a:
             return -1
     return 0
+
+def test_mount_rro_no_redirect():
+    """Verify rro is applied to the new mount and not to where its target leads to after the mount."""
+    if subprocess.call([get_init_path(), "check-feature", "open_tree"]) != 0 or \
+       subprocess.call([get_init_path(), "check-feature", "move_mount"]) != 0:
+        return (77, "requires open_tree and move_mount syscalls")
+
+    # There is no libc wrapper to probe for mount_setattr on older systems.
+    ctypes.CDLL(None, use_errno=True).syscall(442, -1, b"", 0, None, 0)
+    if ctypes.get_errno() == errno.ENOSYS:
+        return (77, "requires the mount_setattr syscall")
+
+    def prepare_rootfs(rootfs):
+        os.makedirs(os.path.join(rootfs, "dir"))
+        os.makedirs(os.path.join(rootfs, "other"))
+        os.symlink(".", os.path.join(rootfs, "dir", "x"))
+        os.symlink("dir/x", os.path.join(rootfs, "link"))
+
+    source = tempfile.mkdtemp(dir=get_tests_root())
+    os.symlink("/other", os.path.join(source, "x"))
+
+    try:
+        for userns in [True, False]:
+            conf = base_config()
+            conf['process']['args'] = ['/init', 'cat', '/proc/self/mountinfo']
+            add_all_namespaces(conf, userns=userns)
+            conf['mounts'].append({"destination": "/other", "type": "tmpfs", "source": "tmpfs", "options": ["rw"]})
+            conf['mounts'].append({"destination": "/link", "type": "bind", "source": source, "options": ["rbind", "rro"]})
+            out, _ = run_and_get_output(conf, hide_stderr=True, callback_prepare_rootfs=prepare_rootfs)
+            flags = {}
+            for line in out.splitlines():
+                fields = line.split()
+                flags[fields[4]] = fields[5].split(",")
+            if "ro" not in flags["/dir"] or "rw" not in flags["/other"]:
+                logger.info("rro applied to the wrong mount, userns=%s: %s", userns, out)
+                return -1
+        return 0
+    finally:
+        shutil.rmtree(source, ignore_errors=True)
 
 @requires_libmount
 def test_mount_rw():
@@ -2117,6 +2257,7 @@ def test_ro_cgroup2_mount_not_written():
 all_tests = {
     "mount-ro" : test_mount_ro,
     "mount-rro" : test_mount_rro,
+    "mount-rro-no-redirect": test_mount_rro_no_redirect,
     "mount-rw" : test_mount_rw,
     "mount-relatime" : test_mount_relatime,
     "mount-strictatime" : test_mount_strictatime,
@@ -2135,6 +2276,8 @@ all_tests = {
     "mount-bind-source-in-rootfs": test_mount_bind_source_in_rootfs,
     "mount-bind-source-proc-self-fd": test_mount_bind_source_proc_self_fd,
     "mount-tmpfs-to-rootfs": test_mount_tmpfs_to_rootfs,
+    "mount-tmpfs-tmpcopyup": test_mount_tmpfs_tmpcopyup,
+    "mount-tmpcopyup-no-redirect": test_mount_tmpcopyup_no_redirect,
     "mount-nodev" : test_mount_nodev,
     "mount-path-with-multiple-slashes" : test_mount_path_with_multiple_slashes,
     "mount-userns-bind-mount" : test_userns_bind_mount,

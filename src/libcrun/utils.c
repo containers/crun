@@ -2481,7 +2481,7 @@ copy_xattr (int sfd, int dfd, const char *srcname, const char *destname, libcrun
 #endif
 
 static int
-copy_rec_stat_file_at (int dfd, const char *path, mode_t *mode, off_t *size, dev_t *rdev, uid_t *uid, gid_t *gid)
+copy_rec_stat_fd (int fd, mode_t *mode, off_t *size, dev_t *rdev, uid_t *uid, gid_t *gid)
 {
   struct stat st;
   int ret;
@@ -2491,7 +2491,7 @@ copy_rec_stat_file_at (int dfd, const char *path, mode_t *mode, off_t *size, dev
     0,
   };
 
-  ret = statx (dfd, path, AT_SYMLINK_NOFOLLOW | AT_STATX_DONT_SYNC,
+  ret = statx (fd, "", AT_EMPTY_PATH | AT_STATX_DONT_SYNC,
                STATX_TYPE | STATX_MODE | STATX_SIZE | STATX_UID | STATX_GID, &stx);
   if (UNLIKELY (ret < 0))
     {
@@ -2511,7 +2511,7 @@ copy_rec_stat_file_at (int dfd, const char *path, mode_t *mode, off_t *size, dev
 
 fallback:
 #endif
-  ret = fstatat (dfd, path, &st, AT_SYMLINK_NOFOLLOW);
+  ret = fstat (fd, &st);
 
   *mode = st.st_mode;
   *size = st.st_size;
@@ -2522,8 +2522,26 @@ fallback:
   return ret;
 }
 
+/* ALLPERMS is not defined by POSIX.  */
+#ifndef ALLPERMS
+#  define ALLPERMS (S_ISUID | S_ISGID | S_ISVTX | S_IRWXU | S_IRWXG | S_IRWXO)
+#endif
+
+static int
+copy_rec_set_owner_and_mode (int fd, const char *dirname, const char *name, mode_t mode, uid_t uid, gid_t gid,
+                             libcrun_error_t *err)
+{
+  if (UNLIKELY (fchown (fd, uid, gid) < 0))
+    return crun_make_error (err, errno, "fchown `%s/%s`", dirname, name);
+
+  if (UNLIKELY (fchmod (fd, mode & ALLPERMS) < 0))
+    return crun_make_error (err, errno, "fchmod `%s/%s`", dirname, name);
+
+  return 0;
+}
+
 int
-copy_recursive_fd_to_fd (int srcdirfd, int dfd, const char *srcname, const char *destname, libcrun_error_t *err)
+copy_recursive_fd_to_fd (int procfd, int srcdirfd, int dfd, const char *srcname, const char *destname, libcrun_error_t *err)
 {
   cleanup_close int destdirfd = dfd;
   cleanup_dir DIR *dsrcfd = NULL;
@@ -2538,9 +2556,11 @@ copy_recursive_fd_to_fd (int srcdirfd, int dfd, const char *srcname, const char 
 
   for (de = readdir (dsrcfd); de; de = readdir (dsrcfd))
     {
+      cleanup_close int pathfd = -1;
       cleanup_close int srcfd = -1;
       cleanup_close int destfd = -1;
       cleanup_free char *target_buf = NULL;
+      proc_fd_path_t fd_path;
       int ret;
       mode_t mode;
       off_t st_size;
@@ -2551,18 +2571,28 @@ copy_recursive_fd_to_fd (int srcdirfd, int dfd, const char *srcname, const char 
       if (strcmp (de->d_name, ".") == 0 || strcmp (de->d_name, "..") == 0)
         continue;
 
-      ret = copy_rec_stat_file_at (dirfd (dsrcfd), de->d_name, &mode, &st_size, &rdev, &uid, &gid);
+      /* Take a reference to the source first, so that what is copied is the
+         inode that was checked, whatever its name refers to later.  */
+      pathfd = openat (dirfd (dsrcfd), de->d_name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+      if (UNLIKELY (pathfd < 0))
+        return crun_make_error (err, errno, "open `%s/%s`", srcname, de->d_name);
+
+      ret = copy_rec_stat_fd (pathfd, &mode, &st_size, &rdev, &uid, &gid);
       if (UNLIKELY (ret < 0))
         return crun_make_error (err, errno, "stat `%s/%s`", srcname, de->d_name);
 
+      get_self_fd_path (fd_path, pathfd);
+
+      /* The destination must be created here: a name listed twice, because the
+         source is being modified, is an error.  */
       switch (mode & S_IFMT)
         {
         case S_IFREG:
-          srcfd = openat (dirfd (dsrcfd), de->d_name, O_NONBLOCK | O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+          srcfd = openat (procfd, fd_path, O_NONBLOCK | O_RDONLY | O_CLOEXEC);
           if (UNLIKELY (srcfd < 0))
             return crun_make_error (err, errno, "open `%s/%s`", srcname, de->d_name);
 
-          destfd = openat (destdirfd, de->d_name, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0777);
+          destfd = openat (destdirfd, de->d_name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0700);
           if (UNLIKELY (destfd < 0))
             return crun_make_error (err, errno, "open `%s/%s`", destname, de->d_name);
 
@@ -2576,22 +2606,26 @@ copy_recursive_fd_to_fd (int srcdirfd, int dfd, const char *srcname, const char 
             return ret;
 #endif
 
-          TEMP_FAILURE_RETRY (close (destfd));
-          destfd = -1;
+          ret = copy_rec_set_owner_and_mode (destfd, destname, de->d_name, mode, uid, gid, err);
+          if (UNLIKELY (ret < 0))
+            return ret;
           break;
 
         case S_IFDIR:
-          ret = mkdirat (destdirfd, de->d_name, mode);
+          ret = mkdirat (destdirfd, de->d_name, 0700);
           if (UNLIKELY (ret < 0))
             return crun_make_error (err, errno, "mkdir `%s/%s`", destname, de->d_name);
 
-          srcfd = openat (dirfd (dsrcfd), de->d_name, O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+          srcfd = openat (pathfd, ".", O_DIRECTORY | O_CLOEXEC);
           if (UNLIKELY (srcfd < 0))
             return crun_make_error (err, errno, "open directory `%s/%s`", srcname, de->d_name);
 
+          /* Keep as few fds as possible open while descending.  */
+          close_and_reset (&pathfd);
+
           destfd = openat (destdirfd, de->d_name, O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
           if (UNLIKELY (destfd < 0))
-            return crun_make_error (err, errno, "open directory `%s/%s`", srcname, de->d_name);
+            return crun_make_error (err, errno, "open directory `%s/%s`", destname, de->d_name);
 
 #ifdef HAVE_FGETXATTR
           ret = (int) copy_xattr (srcfd, destfd, de->d_name, de->d_name, err);
@@ -2599,21 +2633,29 @@ copy_recursive_fd_to_fd (int srcdirfd, int dfd, const char *srcname, const char 
             return ret;
 #endif
 
+          ret = copy_rec_set_owner_and_mode (destfd, destname, de->d_name, mode, uid, gid, err);
+          if (UNLIKELY (ret < 0))
+            return ret;
+
           // copy_recursive_fd_to_fd closes srcfd and destfd
-          ret = copy_recursive_fd_to_fd (srcfd, destfd, de->d_name, de->d_name, err);
+          ret = copy_recursive_fd_to_fd (procfd, srcfd, destfd, de->d_name, de->d_name, err);
           srcfd = destfd = -1;
           if (UNLIKELY (ret < 0))
             return ret;
           break;
 
         case S_IFLNK:
-          ret = safe_readlinkat (dirfd (dsrcfd), de->d_name, &target_buf, st_size, err);
+          ret = safe_readlinkat (pathfd, "", &target_buf, st_size, err);
           if (UNLIKELY (ret < 0))
             return ret;
 
           ret = symlinkat (target_buf, destdirfd, de->d_name);
           if (UNLIKELY (ret < 0))
             return crun_make_error (err, errno, "symlinkat `%s/%s`", destname, de->d_name);
+
+          ret = fchownat (destdirfd, de->d_name, uid, gid, AT_SYMLINK_NOFOLLOW);
+          if (UNLIKELY (ret < 0))
+            return crun_make_error (err, errno, "fchownat `%s/%s`", destname, de->d_name);
           break;
 
         case S_IFBLK:
@@ -2623,28 +2665,21 @@ copy_recursive_fd_to_fd (int srcdirfd, int dfd, const char *srcname, const char 
           ret = mknodat (destdirfd, de->d_name, mode, rdev);
           if (UNLIKELY (ret < 0))
             return crun_make_error (err, errno, "mknodat `%s/%s`", destname, de->d_name);
+
+          /* It must not be opened, so use an O_PATH fd.  */
+          destfd = openat (destdirfd, de->d_name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+          if (UNLIKELY (destfd < 0))
+            return crun_make_error (err, errno, "open `%s/%s`", destname, de->d_name);
+
+          ret = fchownat (destfd, "", uid, gid, AT_EMPTY_PATH);
+          if (UNLIKELY (ret < 0))
+            return crun_make_error (err, errno, "fchownat `%s/%s`", destname, de->d_name);
+
+          get_self_fd_path (fd_path, destfd);
+          ret = fchmodat (procfd, fd_path, mode & ALLPERMS, 0);
+          if (UNLIKELY (ret < 0))
+            return crun_make_error (err, errno, "fchmodat `%s/%s`", destname, de->d_name);
           break;
-        }
-
-      ret = fchownat (destdirfd, de->d_name, uid, gid, AT_SYMLINK_NOFOLLOW);
-      if (UNLIKELY (ret < 0))
-        return crun_make_error (err, errno, "fchownat `%s/%s`", destname, de->d_name);
-
-      /*
-       * ALLPERMS is not defined by POSIX
-       */
-#ifndef ALLPERMS
-#  define ALLPERMS (S_ISUID | S_ISGID | S_ISVTX | S_IRWXU | S_IRWXG | S_IRWXO)
-#endif
-
-      ret = fchmodat (destdirfd, de->d_name, mode & ALLPERMS, AT_SYMLINK_NOFOLLOW);
-      if (UNLIKELY (ret < 0))
-        {
-          /* If the operation fails with ENOTSUP we are dealing with a symlink, so ignore it.  */
-          if (errno == ENOTSUP)
-            continue;
-
-          return crun_make_error (err, errno, "fchmodat `%s/%s`", destname, de->d_name);
         }
     }
 

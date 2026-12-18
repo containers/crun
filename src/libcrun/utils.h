@@ -405,7 +405,7 @@ has_dir_prefix (const char *str, const char *prefix)
 
 int find_executable (char **exec_path, const char *executable_path, const char *cwd, libcrun_error_t *err);
 
-int copy_recursive_fd_to_fd (int srcfd, int destfd, const char *srcname, const char *destname, libcrun_error_t *err);
+int copy_recursive_fd_to_fd (int procfd, int srcfd, int destfd, const char *srcname, const char *destname, libcrun_error_t *err);
 
 int set_home_env (uid_t uid);
 
