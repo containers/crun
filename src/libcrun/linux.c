@@ -880,7 +880,7 @@ get_mount_flags_or_option (const char *name, int current_flags, unsigned long *e
   /* A null element of the array of options in the configuration is parsed
      into a NULL, which is not an option to be honored.  */
   if (name == NULL)
-    return 0;
+    return current_flags;
 
   flags = get_mount_flags (name, current_flags, &found, extra_flags, rec_clear, rec_set);
   if (found)
@@ -911,7 +911,7 @@ get_mount_flags_or_option (const char *name, int current_flags, unsigned long *e
   else
     *option = xstrdup (name);
 
-  return 0;
+  return current_flags;
 }
 
 int
@@ -3546,7 +3546,7 @@ process_single_mount (libcrun_container_t *container, const char *rootfs,
       size_t j;
 
       for (j = 0; j < mount->options_len; j++)
-        flags |= get_mount_flags_or_option (mount->options[j], flags, &extra_flags, &data, &rec_clear, &rec_set);
+        flags = get_mount_flags_or_option (mount->options[j], flags, &extra_flags, &data, &rec_clear, &rec_set);
     }
 
   if (type == NULL && (flags & MS_BIND) == 0)
@@ -3588,7 +3588,7 @@ process_single_mount (libcrun_container_t *container, const char *rootfs,
       if (! has_mount_flag_options (mount))
         remount_how = MOUNT_NO_REMOUNT;
       else
-        cleared_flags = get_mount_cleared_flags (mount) & ~flags;
+        cleared_flags = get_mount_cleared_flags (mount) & ~(flags | rec_set);
 
       if (path_is_slash_dev (mount->destination))
         get_private_data (container)->mount_dev_from_host = true;
@@ -3911,7 +3911,7 @@ libcrun_container_do_bind_mount (libcrun_container_t *container, char *mount_sou
       size_t j;
 
       for (j = 0; j < mount_options_len; j++)
-        flags |= get_mount_flags_or_option (mount_options[j], flags, &extra_flags, &data, &rec_clear, &rec_set);
+        flags = get_mount_flags_or_option (mount_options[j], flags, &extra_flags, &data, &rec_clear, &rec_set);
     }
 
   if (path_is_slash_dev (mount_destination))
@@ -4492,9 +4492,9 @@ open_mount_of_type (libcrun_container_t *container,
   fstype = mount->type;
 
   for (j = 0; j < mount->options_len; j++)
-    mnt_flags |= get_mount_flags_or_option (mount->options[j],
-                                            mnt_flags, &mnt_extra, &mnt_data,
-                                            &mnt_rec_clear, &mnt_rec_set);
+    mnt_flags = get_mount_flags_or_option (mount->options[j],
+                                           mnt_flags, &mnt_extra, &mnt_data,
+                                           &mnt_rec_clear, &mnt_rec_set);
 
   if (def->linux && def->linux->mount_label)
     {
@@ -4846,9 +4846,9 @@ setup_mount_namespace (libcrun_container_t *container, bool no_pivot, char **roo
           size_t j;
 
           for (j = 0; j < def->mounts[i]->options_len; j++)
-            mnt_flags |= get_mount_flags_or_option (def->mounts[i]->options[j],
-                                                    mnt_flags, &mnt_extra, &mnt_data,
-                                                    &mnt_rec_clear, &mnt_rec_set);
+            mnt_flags = get_mount_flags_or_option (def->mounts[i]->options[j],
+                                                   mnt_flags, &mnt_extra, &mnt_data,
+                                                   &mnt_rec_clear, &mnt_rec_set);
 
           if (mnt_extra & OPTION_COPY_SYMLINK)
             {
@@ -9523,7 +9523,7 @@ get_runtime_mount_flags (libcrun_container_t *container, runtime_spec_schema_def
     return get_default_flags (container, mount->destination, &data);
 
   for (j = 0; j < mount->options_len; j++)
-    flags |= get_mount_flags_or_option (mount->options[j], flags, &extra_flags, &data, rec_clear, rec_set);
+    flags = get_mount_flags_or_option (mount->options[j], flags, &extra_flags, &data, rec_clear, rec_set);
 
   return flags;
 }
