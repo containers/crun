@@ -62,6 +62,10 @@
 #  define __NR_seccomp 0xffff // seccomp syscall number unknown for this architecture
 #endif
 
+#ifndef MFD_NOEXEC_SEAL
+#  define MFD_NOEXEC_SEAL 0x0008U
+#endif
+
 #ifndef SECCOMP_SET_MODE_STRICT
 #  define SECCOMP_SET_MODE_STRICT 0
 #endif
@@ -198,6 +202,71 @@ fail:
   return crun_make_error (err, 0, "seccomp get action `%s`", name);
 }
 
+#  ifndef HAVE_SECCOMP_EXPORT_BPF_MEM
+/* A memfd is not affected by the free space, the write is short only
+   when it reaches RLIMIT_FSIZE.  */
+static int
+export_bpf_to_memfd (scmp_filter_ctx ctx, int memfd, char **bpf, size_t *len, libcrun_error_t *err)
+{
+  struct rlimit rl;
+  int ret;
+
+  ret = seccomp_export_bpf (ctx, memfd);
+  if (UNLIKELY (ret < 0))
+    return crun_make_error (err, -ret, "seccomp_export_bpf");
+
+  if (UNLIKELY (lseek (memfd, 0, SEEK_SET) < 0))
+    return crun_make_error (err, errno, "lseek seccomp memfd");
+
+  ret = read_all_fd (memfd, "seccomp memfd", bpf, len, err);
+  if (UNLIKELY (ret < 0))
+    return ret;
+
+  ret = getrlimit (RLIMIT_FSIZE, &rl);
+  if (UNLIKELY (ret < 0))
+    return crun_make_error (err, errno, "getrlimit (RLIMIT_FSIZE)");
+  if (UNLIKELY (rl.rlim_cur != RLIM_INFINITY && *len >= rl.rlim_cur))
+    return crun_make_error (err, EFBIG, "the seccomp filter exceeds RLIMIT_FSIZE");
+
+  return 0;
+}
+
+/* A pipe is not affected by the free space or by RLIMIT_FSIZE, the write
+   is short only when it fills the pipe.  */
+static int
+export_bpf_to_pipe (scmp_filter_ctx ctx, char **bpf, size_t *len, libcrun_error_t *err)
+{
+  cleanup_close int pipe_r = -1;
+  cleanup_close int pipe_w = -1;
+  int p[2];
+  int ret;
+
+  ret = pipe2 (p, O_CLOEXEC | O_NONBLOCK);
+  if (UNLIKELY (ret < 0))
+    return crun_make_error (err, errno, "pipe");
+  pipe_r = p[0];
+  pipe_w = p[1];
+
+  ret = seccomp_export_bpf (ctx, pipe_w);
+  if (UNLIKELY (ret < 0))
+    return crun_make_error (err, -ret, "seccomp_export_bpf");
+
+  close_and_reset (&pipe_w);
+
+  ret = read_all_fd (pipe_r, "seccomp pipe", bpf, len, err);
+  if (UNLIKELY (ret < 0))
+    return ret;
+
+  ret = fcntl (pipe_r, F_GETPIPE_SZ);
+  if (UNLIKELY (ret < 0))
+    return crun_make_error (err, errno, "fcntl (F_GETPIPE_SZ)");
+  if (UNLIKELY (*len >= (size_t) ret))
+    return crun_make_error (err, 0, "the seccomp filter does not fit in a pipe");
+
+  return 0;
+}
+#  endif
+
 /* seccomp_export_bpf issues a single write and succeeds even when it is
    short, so retrieve the whole program first and write it with safe_write,
    which fails on ENOSPC or EFBIG instead of leaving a truncated filter.  */
@@ -219,33 +288,20 @@ export_bpf (scmp_filter_ctx ctx, int fd, libcrun_error_t *err)
   if (UNLIKELY (ret < 0))
     return crun_make_error (err, -ret, "seccomp_export_bpf_mem");
 #  else
-  cleanup_close int pipe_r = -1;
-  cleanup_close int pipe_w = -1;
-  int p[2];
+  cleanup_close int memfd = -1;
 
-  /* A pipe is not affected by the free space or by RLIMIT_FSIZE, the write
-     is short only when it fills the pipe.  */
-  ret = pipe2 (p, O_CLOEXEC | O_NONBLOCK);
-  if (UNLIKELY (ret < 0))
-    return crun_make_error (err, errno, "pipe");
-  pipe_r = p[0];
-  pipe_w = p[1];
-
-  ret = seccomp_export_bpf (ctx, pipe_w);
-  if (UNLIKELY (ret < 0))
-    return crun_make_error (err, -ret, "seccomp_export_bpf");
-
-  close_and_reset (&pipe_w);
-
-  ret = read_all_fd (pipe_r, "seccomp pipe", &bpf, &len, err);
+#    ifdef HAVE_MEMFD_CREATE
+  /* Kernels older than 6.3 reject MFD_NOEXEC_SEAL with EINVAL.  */
+  memfd = memfd_create ("seccomp-bpf", MFD_CLOEXEC | MFD_NOEXEC_SEAL);
+  if (memfd < 0 && errno == EINVAL)
+    memfd = memfd_create ("seccomp-bpf", MFD_CLOEXEC);
+#    endif
+  if (memfd >= 0)
+    ret = export_bpf_to_memfd (ctx, memfd, &bpf, &len, err);
+  else
+    ret = export_bpf_to_pipe (ctx, &bpf, &len, err);
   if (UNLIKELY (ret < 0))
     return ret;
-
-  ret = fcntl (pipe_r, F_GETPIPE_SZ);
-  if (UNLIKELY (ret < 0))
-    return crun_make_error (err, errno, "fcntl (F_GETPIPE_SZ)");
-  if (UNLIKELY (len >= (size_t) ret))
-    return crun_make_error (err, 0, "the seccomp filter does not fit in a pipe");
 #  endif
 
   return safe_write (fd, "seccomp.bpf", bpf, len, err);
