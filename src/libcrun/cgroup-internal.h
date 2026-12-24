@@ -33,6 +33,7 @@ enum
   CGROUP_PIDS = 1 << 4,
   CGROUP_IO = 1 << 5,
   CGROUP_MISC = 1 << 6,
+  CGROUP_DMEM = 1 << 7,
 };
 
 struct libcrun_cgroup_status
