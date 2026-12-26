@@ -1019,10 +1019,8 @@ do_remount (libcrun_container_t *container, int targetfd, const char *target, un
         return crun_make_error (err, errno, "statfs `%s`", target);
 
       current_flags = mount_flags_from_statfs (sfs.f_flags);
-      if (saved_errno == EPERM && (current_flags & cleared_flags))
-        return crun_make_error (err, EPERM, "remount `%s`: cannot clear locked mount flags", target);
 
-      remount_flags = current_flags & (MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOSYMFOLLOW);
+      remount_flags = current_flags & (MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOSYMFOLLOW) & ~cleared_flags;
       if (! (flags & MOUNT_ATIME_FLAGS))
         remount_flags |= current_flags & MOUNT_ATIME_FLAGS;
 
@@ -1033,11 +1031,23 @@ do_remount (libcrun_container_t *container, int targetfd, const char *target, un
             return 0;
 
           /* If it still fails and MS_RDONLY is present in the mount, try adding it.  */
-          if (current_flags & MS_RDONLY)
+          if ((current_flags & MS_RDONLY) && ! (cleared_flags & MS_RDONLY))
             ret = remount (procfd, targetfd, target, flags | remount_flags | MS_RDONLY, data);
         }
+      else if (current_flags & cleared_flags)
+        {
+          ret = -1;
+          errno = saved_errno;
+        }
       if (UNLIKELY (ret < 0))
-        return crun_make_error (err, errno, "remount `%s`", target);
+        {
+          bool same_atime = ((flags | remount_flags) & MOUNT_ATIME_FLAGS) == (current_flags & MOUNT_ATIME_FLAGS);
+
+          if (errno == EPERM && (current_flags & cleared_flags) && same_atime)
+            return crun_make_error (err, errno, "remount `%s`: cannot clear locked mount flags", target);
+
+          return crun_make_error (err, errno, "remount `%s`", target);
+        }
     }
   return 0;
 }

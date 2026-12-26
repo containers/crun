@@ -1533,16 +1533,10 @@ def test_bind_mount_clear_locked_flag():
     ])
 
 
-def test_bind_mount_clear_locked_ro():
-    """Clearing the locked ro flag of a bind mount source must fail, also when
-    the options set it before clearing it."""
-    if not hasattr(os, 'unshare'):
-        return (77, "requires os.unshare (Python 3.12)")
-    if subprocess.call(["unshare", "-rm", "unshare", "-rm", "true"], stderr=subprocess.DEVNULL) != 0:
-        return (77, "cannot create nested user namespaces")
-
-    source_dir = os.path.join(get_tests_root(), "locked-ro")
-    os.makedirs(source_dir)
+def helper_lock_mount_flags(source_dir, locked_flags, flags=None):
+    """Return a preexec_fn that mounts a tmpfs with LOCKED_FLAGS on SOURCE_DIR and
+    enters a user namespace where they are locked.  FLAGS, if specified, are the
+    flags set from there, so the ones not in LOCKED_FLAGS are not locked."""
     uid, gid = os.geteuid(), os.getegid()
 
     def unshare_userns(uid, gid):
@@ -1556,8 +1550,31 @@ def test_bind_mount_clear_locked_ro():
         # in the second one.
         unshare_userns(uid, gid)
         subprocess.check_call(["mount", "-t", "tmpfs", "tmpfs", source_dir])
-        subprocess.check_call(["mount", "-o", "remount,bind,ro", source_dir])
+        subprocess.check_call(["mount", "-o", "remount,bind," + locked_flags, source_dir])
         unshare_userns(0, 0)
+        if flags is not None:
+            subprocess.check_call(["mount", "-o", "remount,bind," + flags, source_dir])
+
+    return lock_source
+
+
+def check_nested_userns():
+    if not hasattr(os, 'unshare'):
+        return (77, "requires os.unshare (Python 3.12)")
+    if subprocess.call(["unshare", "-rm", "unshare", "-rm", "true"], stderr=subprocess.DEVNULL) != 0:
+        return (77, "cannot create nested user namespaces")
+    return None
+
+
+def test_bind_mount_clear_locked_ro():
+    """Clearing the locked ro flag of a bind mount source must fail, also when
+    the options set it before clearing it."""
+    skip = check_nested_userns()
+    if skip:
+        return skip
+
+    source_dir = os.path.join(get_tests_root(), "locked-ro")
+    os.makedirs(source_dir)
 
     cases = [
         (["bind", "rw"], True),
@@ -1567,7 +1584,60 @@ def test_bind_mount_clear_locked_ro():
     if is_mount_setattr_available():
         # The recursive options are applied last, so the mount is still ro.
         cases.append((["bind", "rro", "rw"], False))
-    return helper_bind_mount_clear_locked_flag(source_dir, cases, preexec_fn=lock_source)
+    return helper_bind_mount_clear_locked_flag(source_dir, cases, preexec_fn=helper_lock_mount_flags(source_dir, "ro"))
+
+
+def test_bind_mount_locked_flags_fallback():
+    """In an existing user namespace, the locked flags which are not mentioned by
+    the mount options are kept, and clearing explicitly a locked flag fails."""
+    skip = check_nested_userns()
+    if skip:
+        return skip
+
+    source_dir = os.path.join(get_tests_root(), "locked-flags")
+    os.makedirs(source_dir)
+
+    locked_error = "remount `foo`: cannot clear locked mount flags: Operation not permitted"
+    generic_error = "remount `foo`: Operation not permitted"
+    # (locked flags, flags set later, options, expected flags or error)
+    cases = [
+        ("nosuid", "ro,nosuid", ["bind", "rw"], {"rw", "nosuid"}),
+        ("nosuid", "ro,nosuid", ["bind", "ro", "rw"], {"rw", "nosuid"}),
+        ("nosuid", "ro,nosuid", ["bind", "rw", "relatime"], {"rw", "nosuid"}),
+        ("nosuid,nodev", "ro,nosuid,nodev,noexec", ["bind", "rw", "exec"], {"rw", "nosuid", "nodev"}),
+        ("nosuid", "ro,nosuid", ["bind", "rw", "suid"], locked_error),
+        ("nosuid", "ro,nosuid", ["bind", "rw", "noatime"], generic_error),
+        ("nosuid", None, ["bind", "suid"], locked_error),
+        ("ro", None, ["bind", "rw"], locked_error),
+        ("ro,nosuid", None, ["bind", "rw"], locked_error),
+        ("nosuid", None, ["bind", "suid", "relatime"], locked_error),
+        ("nosuid,strictatime", None, ["bind", "suid", "strictatime"], locked_error),
+        ("ro", None, ["bind", "rw", "relatime"], locked_error),
+        ("ro,nosuid", None, ["bind", "rw", "nosuid", "relatime"], locked_error),
+        ("ro,nosuid", None, ["bind", "nosuid"], {"ro", "nosuid"}),
+        ("ro,nosuid", None, ["bind", "nodev"], {"ro", "nosuid", "nodev"}),
+        ("ro", None, ["bind", "relatime"], {"ro"}),
+        ("ro", "ro,nosuid", ["bind", "suid"], {"ro"}),
+    ]
+    for locked_flags, source_flags, options, expected in cases:
+        conf = base_config()
+        add_all_namespaces(conf)
+        conf['process']['args'] = ['/init', 'cat', '/proc/self/mounts']
+        conf['mounts'].append({"destination": "/foo", "type": "bind", "source": source_dir, "options": options})
+        try:
+            out, _ = run_and_get_output(conf, preexec_fn=helper_lock_mount_flags(source_dir, locked_flags, source_flags))
+        except subprocess.CalledProcessError as e:
+            out = e.output.decode()
+            ok = isinstance(expected, str) and expected in out
+        else:
+            fields = [line.split() for line in out.split("\n")]
+            flags = [set(f[3].split(",")) for f in fields if len(f) > 3 and f[1] == "/foo"]
+            ok = len(flags) == 1 and flags[0] & {"ro", "rw", "nosuid", "nodev", "noexec"} == expected
+        if not ok:
+            logger.info("locked %s, source %s, options %s: expected %s, got: %s",
+                        locked_flags, source_flags, options, expected, out)
+            return -1
+    return 0
 
 
 def test_mount_options_order():
@@ -2387,6 +2457,7 @@ all_tests = {
     "mount-bind-flags" : test_bind_mount_flags,
     "mount-bind-clear-locked-flag" : test_bind_mount_clear_locked_flag,
     "mount-bind-clear-locked-ro" : test_bind_mount_clear_locked_ro,
+    "mount-bind-locked-flags-fallback" : test_bind_mount_locked_flags_fallback,
     "mount-options-order" : test_mount_options_order,
     "mount-idmapped-mounts-symlink" : test_userns_bind_mount_symlink,
     "mount-linux-readonly-should-inherit-flags": test_mount_readonly_should_inherit_options_from_parent,
