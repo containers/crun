@@ -1009,11 +1009,15 @@ do_remount (libcrun_container_t *container, int targetfd, const char *target, un
   if (UNLIKELY (ret < 0))
     {
       unsigned long current_flags, remount_flags;
+      int saved_errno = errno;
       struct statfs sfs;
 
       ret = targetfd >= 0 ? fstatfs (targetfd, &sfs) : statfs (target, &sfs);
       if (UNLIKELY (ret < 0))
         return crun_make_error (err, errno, "statfs `%s`", target);
+
+      ret = -1;
+      errno = saved_errno;
 
       current_flags = mount_flags_from_statfs (sfs.f_flags);
 
@@ -1026,11 +1030,12 @@ do_remount (libcrun_container_t *container, int targetfd, const char *target, un
           ret = remount (procfd, targetfd, target, flags | remount_flags, data);
           if (LIKELY (ret == 0))
             return 0;
-
-          /* If it still fails and MS_RDONLY is present in the mount, try adding it.  */
-          if (current_flags & MS_RDONLY)
-            ret = remount (procfd, targetfd, target, flags | remount_flags | MS_RDONLY, data);
         }
+
+      /* If it still fails and MS_RDONLY is present in the mount, try adding it.  */
+      if ((current_flags & MS_RDONLY) && ! (flags & MS_RDONLY))
+        ret = remount (procfd, targetfd, target, flags | remount_flags | MS_RDONLY, data);
+
       if (UNLIKELY (ret < 0))
         return crun_make_error (err, errno, "remount `%s`", target);
     }

@@ -1496,6 +1496,27 @@ def test_bind_mount_flags():
     return 0
 
 
+def test_bind_mount_locked_atime():
+    """Changing the locked atime mode of a bind mount in a user namespace must fail."""
+    if not is_rootless():
+        return (77, "requires a rootless user")
+
+    noatime = os.statvfs(get_tests_root()).f_flag & os.ST_NOATIME
+    conf = base_config()
+    conf['process']['args'] = ['/init', 'true']
+    add_all_namespaces(conf, userns=True)
+    conf['mounts'].append({"destination": "/foo", "type": "bind", "source": get_tests_root(),
+                           "options": ["bind", "nosuid", "nodev", "noexec", "relatime" if noatime else "noatime"]})
+    try:
+        run_and_get_output(conf)
+    except subprocess.CalledProcessError as e:
+        if "remount `foo`: Operation not permitted" in e.output.decode():
+            return 0
+        logger.info("unexpected error: %s", e.output.decode())
+        return -1
+    logger.info("the container was expected to fail")
+    return -1
+
 def test_idmapped_mounts_without_userns():
     if is_rootless():
         return (77, "requires root privileges")
@@ -2283,6 +2304,7 @@ all_tests = {
     "mount-idmapped-mounts" : test_idmapped_mounts,
     "mount-idmapped-mounts-without-userns" : test_idmapped_mounts_without_userns,
     "mount-bind-flags" : test_bind_mount_flags,
+    "mount-bind-locked-atime" : test_bind_mount_locked_atime,
     "mount-idmapped-mounts-symlink" : test_userns_bind_mount_symlink,
     "mount-linux-readonly-should-inherit-flags": test_mount_readonly_should_inherit_options_from_parent,
     "proc-linux-readonly-should-inherit-flags": test_proc_readonly_should_inherit_options_from_parent,
