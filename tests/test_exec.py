@@ -94,6 +94,45 @@ def test_uid_tty():
                 logger.info("warning: failed to cleanup container %s: %s", cid, cleanup_e)
     return 0
 
+def test_exec_terminal_host_devpts():
+    """exec -t as a non-root user with a bind mount of the host /dev/pts,
+    whose tty group is not mapped in the container user namespace."""
+    if is_rootless():
+        return (77, "requires root privileges")
+
+    devpts_gid = None
+    with open("/proc/self/mountinfo") as f:
+        for line in f:
+            fields = line.split()
+            if fields[4] == "/dev/pts" and fields[-3] == "devpts":
+                for opt in fields[-1].split(","):
+                    if opt.startswith("gid="):
+                        devpts_gid = int(opt[4:])
+    if devpts_gid is None or devpts_gid < 2:
+        return (77, "requires /dev/pts mounted with a gid outside of 0-1")
+
+    conf = base_config()
+    conf['process']['args'] = ['/init', 'pause']
+    add_all_namespaces(conf, userns=True)
+    mapping = [{"containerID": 0, "hostID": 0, "size": 2}]
+    conf['linux']['uidMappings'] = mapping
+    conf['linux']['gidMappings'] = mapping
+    conf['mounts'] = [m for m in conf['mounts'] if m['destination'] != '/dev/pts']
+    conf['mounts'].append({"destination": "/dev/pts", "type": "bind", "source": "/dev/pts", "options": ["bind"]})
+
+    cid = None
+    try:
+        _, cid = run_and_get_output(conf, hide_stderr=True, command='run', detach=True, stdin_dev_null=True)
+        args = [get_crun_path(), "--root", get_tests_root_status(), "exec", "-t", "--user", "1", cid, "/init", "true"]
+        subprocess.check_output(args, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    except subprocess.CalledProcessError as e:
+        logger.info("command failed: %s", e.output.decode('utf-8', errors='ignore') if e.output else e)
+        return -1
+    finally:
+        if cid is not None:
+            run_crun_command(["delete", "-f", cid])
+    return 0
+
 def test_exec_root_netns_with_userns():
     if is_rootless():
         return 77
@@ -1029,6 +1068,7 @@ all_tests = {
     "exec_write_pid_file" : test_exec_write_pid_file,
     "exec_populate_home_env_from_process_uid" : test_exec_populate_home_env_from_process_uid,
     "exec-test-uid-tty": test_uid_tty,
+    "exec-terminal-host-devpts": test_exec_terminal_host_devpts,
     "exec-cpu-affinity": test_exec_cpu_affinity,
     "exec-cpu-affinity-from-config": test_exec_cpu_affinity_from_config,
     "exec-getpgrp": test_exec_getpgrp,

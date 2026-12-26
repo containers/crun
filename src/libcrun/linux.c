@@ -5946,7 +5946,7 @@ libcrun_set_sysctl (libcrun_container_t *container, libcrun_error_t *err)
 }
 
 static int
-open_terminal (char **pty, runtime_spec_schema_config_schema_process *process, libcrun_error_t *err)
+open_terminal (char **pty, runtime_spec_schema_config_schema_process *process, gid_t unmapped_gid, libcrun_error_t *err)
 {
   cleanup_close int fd = -1;
   uid_t uid = 0;
@@ -5968,7 +5968,17 @@ open_terminal (char **pty, runtime_spec_schema_config_schema_process *process, l
       /* The slave is now stdin, use the descriptor instead of resolving the path again.  */
       ret = fchown (0, uid, -1);
       if (UNLIKELY (ret < 0))
-        return crun_make_error (err, errno, "chown `%s`", *pty);
+        {
+          int saved_errno = errno;
+          struct stat st;
+
+          /* CAP_CHOWN does not apply to an inode whose group is not mapped in
+             the user namespace, as for a pty on a bind mount of the host
+             /dev/pts.  The owner is left unchanged, the process uses the
+             descriptors already opened.  */
+          if (saved_errno != EPERM || unmapped_gid == (gid_t) -1 || fstat (0, &st) < 0 || st.st_gid != unmapped_gid)
+            return crun_make_error (err, saved_errno, "chown `%s`", *pty);
+        }
     }
 
   ret = get_and_reset (&fd);
@@ -6058,7 +6068,7 @@ libcrun_set_terminal (libcrun_container_t *container, libcrun_error_t *err)
   if (def->process == NULL || ! def->process->terminal)
     return 0;
 
-  fd = open_terminal (&pty, def->process, err);
+  fd = open_terminal (&pty, def->process, (gid_t) -1, err);
   if (UNLIKELY (fd < 0))
     return fd;
 
@@ -8258,6 +8268,7 @@ libcrun_join_process (libcrun_context_t *context,
   cleanup_close int sync_fd = -1;
   struct _clone3_args clone3_args;
   bool need_move_to_cgroup;
+  gid_t overflow_gid;
 
   if (! detach)
     {
@@ -8283,6 +8294,9 @@ libcrun_join_process (libcrun_context_t *context,
       if (UNLIKELY (ret < 0))
         return ret;
     }
+
+  /* Read it now from the crun /proc, the container one is not trusted.  */
+  overflow_gid = get_overflow_gid ();
 
   ret = socketpair (AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sync_socket_fd);
   if (UNLIKELY (ret < 0))
@@ -8422,7 +8436,7 @@ libcrun_join_process (libcrun_context_t *context,
           if (UNLIKELY (ret < 0))
             send_error_to_sync_socket_and_die (sync_fd, true, err);
 
-          ptmx_fd = open_terminal (&pty, process, err);
+          ptmx_fd = open_terminal (&pty, process, overflow_gid, err);
           if (UNLIKELY (ptmx_fd < 0))
             send_error_to_sync_socket_and_die (sync_fd, true, err);
 
