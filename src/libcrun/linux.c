@@ -893,6 +893,8 @@ get_mount_flags_or_option (const char *name, int current_flags, unsigned long *e
         data_flag = "sync";
       else if ((flags & MS_DIRSYNC) && ! (current_flags & MS_DIRSYNC))
         data_flag = "dirsync";
+      else if ((current_flags & MS_SYNCHRONOUS) && ! (flags & MS_SYNCHRONOUS))
+        data_flag = "async";
 
       if (data_flag)
         {

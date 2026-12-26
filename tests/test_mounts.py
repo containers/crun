@@ -1645,9 +1645,22 @@ def test_mount_options_order():
     not affect the flags set before them."""
     # (options, flags which must be set, flags which must be cleared)
     cases = [(["ro", "size=1024k", "nosuid"], ["ro", "nosuid", "size=1024k"], ["rw"])]
-    for flag, clear in [("ro", "rw"), ("nosuid", "suid"), ("nodev", "dev"), ("noexec", "exec")]:
+    for flag, clear in [("ro", "rw"), ("nosuid", "suid"), ("nodev", "dev"), ("noexec", "exec"), ("sync", "async")]:
         cases.append(([flag, clear], [], [flag]))
         cases.append(([clear, flag], [flag], []))
+    cases += [
+        (["sync", "async", "sync"], ["sync"], []),
+        (["async", "sync", "async"], [], ["sync"]),
+        (["sync", "size=1024k", "async"], ["size=1024k"], ["sync"]),
+        (["sync", "dirsync", "async"], ["dirsync"], ["sync"]),
+    ]
+    if is_mount_setattr_available():
+        cases += [
+            (["rsync", "rasync"], [], ["sync"]),
+            (["rasync", "rsync"], ["sync"], []),
+            (["sync", "rasync"], [], ["sync"]),
+            (["rsync", "async"], [], ["sync"]),
+        ]
     for options, must_set, must_clear in cases:
         conf = base_config()
         add_all_namespaces(conf)
