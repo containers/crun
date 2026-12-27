@@ -162,6 +162,7 @@ struct remount_s
   char *target;
   int targetfd;
   unsigned long flags;
+  unsigned long cleared_flags;
   char *data;
 };
 
@@ -879,7 +880,7 @@ get_mount_flags_or_option (const char *name, int current_flags, unsigned long *e
   /* A null element of the array of options in the configuration is parsed
      into a NULL, which is not an option to be honored.  */
   if (name == NULL)
-    return 0;
+    return current_flags;
 
   flags = get_mount_flags (name, current_flags, &found, extra_flags, rec_clear, rec_set);
   if (found)
@@ -892,6 +893,8 @@ get_mount_flags_or_option (const char *name, int current_flags, unsigned long *e
         data_flag = "sync";
       else if ((flags & MS_DIRSYNC) && ! (current_flags & MS_DIRSYNC))
         data_flag = "dirsync";
+      else if ((current_flags & MS_SYNCHRONOUS) && ! (flags & MS_SYNCHRONOUS))
+        data_flag = "async";
 
       if (data_flag)
         {
@@ -910,7 +913,7 @@ get_mount_flags_or_option (const char *name, int current_flags, unsigned long *e
   else
     *option = xstrdup (name);
 
-  return 0;
+  return current_flags;
 }
 
 int
@@ -932,11 +935,12 @@ free_remount (struct remount_s *r)
 }
 
 static struct remount_s *
-make_remount (int targetfd, const char *target, unsigned long flags, const char *data, struct remount_s *next)
+make_remount (int targetfd, const char *target, unsigned long flags, unsigned long cleared_flags, const char *data, struct remount_s *next)
 {
   struct remount_s *ret = xmalloc (sizeof (*ret));
   ret->target = xstrdup (target);
   ret->flags = flags;
+  ret->cleared_flags = cleared_flags;
   ret->data = data ? xstrdup (data) : NULL;
   ret->next = next;
   ret->targetfd = targetfd;
@@ -981,7 +985,7 @@ remount (int procfd, int targetfd, const char *target, unsigned long flags, cons
 }
 
 static int
-do_remount (libcrun_container_t *container, int targetfd, const char *target, unsigned long flags, const char *data, libcrun_error_t *err)
+do_remount (libcrun_container_t *container, int targetfd, const char *target, unsigned long flags, unsigned long cleared_flags, const char *data, libcrun_error_t *err)
 {
   int procfd = -1;
   int ret;
@@ -1009,6 +1013,7 @@ do_remount (libcrun_container_t *container, int targetfd, const char *target, un
   if (UNLIKELY (ret < 0))
     {
       unsigned long current_flags, remount_flags;
+      int saved_errno = errno;
       struct statfs sfs;
 
       ret = targetfd >= 0 ? fstatfs (targetfd, &sfs) : statfs (target, &sfs);
@@ -1017,7 +1022,7 @@ do_remount (libcrun_container_t *container, int targetfd, const char *target, un
 
       current_flags = mount_flags_from_statfs (sfs.f_flags);
 
-      remount_flags = current_flags & (MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOSYMFOLLOW);
+      remount_flags = current_flags & (MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOSYMFOLLOW) & ~cleared_flags;
       if (! (flags & MOUNT_ATIME_FLAGS))
         remount_flags |= current_flags & MOUNT_ATIME_FLAGS;
 
@@ -1028,11 +1033,23 @@ do_remount (libcrun_container_t *container, int targetfd, const char *target, un
             return 0;
 
           /* If it still fails and MS_RDONLY is present in the mount, try adding it.  */
-          if (current_flags & MS_RDONLY)
+          if ((current_flags & MS_RDONLY) && ! (cleared_flags & MS_RDONLY))
             ret = remount (procfd, targetfd, target, flags | remount_flags | MS_RDONLY, data);
         }
+      else if (current_flags & cleared_flags)
+        {
+          ret = -1;
+          errno = saved_errno;
+        }
       if (UNLIKELY (ret < 0))
-        return crun_make_error (err, errno, "remount `%s`", target);
+        {
+          bool same_atime = ((flags | remount_flags) & MOUNT_ATIME_FLAGS) == (current_flags & MOUNT_ATIME_FLAGS);
+
+          if (errno == EPERM && (current_flags & cleared_flags) && same_atime)
+            return crun_make_error (err, errno, "remount `%s`: cannot clear locked mount flags", target);
+
+          return crun_make_error (err, errno, "remount `%s`", target);
+        }
     }
   return 0;
 }
@@ -1063,7 +1080,7 @@ finalize_mounts (libcrun_container_t *container, libcrun_error_t *err)
           crun_error_release (err);
         }
 
-      ret = do_remount (container, r->targetfd, r->target, r->flags, r->data, err);
+      ret = do_remount (container, r->targetfd, r->target, r->flags, r->cleared_flags, r->data, err);
       if (UNLIKELY (ret < 0))
         goto cleanup;
 
@@ -1906,7 +1923,7 @@ make_submounts_readonly (libcrun_container_t *container, int topfd, const char *
           return crun_make_error (err, errno, "open `%s`", points[i]);
         }
 
-      ret = do_remount (container, fd, points[i], MS_REMOUNT | MS_BIND | MS_RDONLY, NULL, err);
+      ret = do_remount (container, fd, points[i], MS_REMOUNT | MS_BIND | MS_RDONLY, 0, NULL, err);
       if (UNLIKELY (ret < 0))
         return ret;
     }
@@ -1993,7 +2010,7 @@ sysfs_userns_fallback (libcrun_container_t *container, const char *target,
 
   ret = do_remount (container, sysfd, target,
                     MS_REMOUNT | MS_BIND | (mountflags & ~ALL_PROPAGATIONS),
-                    NULL, err);
+                    0, NULL, err);
   if (UNLIKELY (ret < 0))
     return ret;
 
@@ -2110,13 +2127,13 @@ apply_propagation_flags (const char *target, int targetfd, const char *real_targ
 static int
 schedule_or_do_remount (libcrun_container_t *container, int *fd, int targetfd,
                         const char *target, bool single_instance, unsigned long mountflags,
-                        const void *data, int extra_flags, libcrun_error_t *err)
+                        unsigned long cleared_flags, const void *data, int extra_flags, libcrun_error_t *err)
 {
   unsigned long remount_flags = MS_REMOUNT | (single_instance ? 0 : MS_BIND) | (mountflags & ~ALL_PROPAGATIONS);
   struct remount_s *r;
 
   if ((remount_flags & MS_RDONLY) == 0 || (extra_flags & MOUNT_NO_DEFERRED_REMOUNT))
-    return do_remount (container, *fd >= 0 ? *fd : targetfd, target, remount_flags, data, err);
+    return do_remount (container, *fd >= 0 ? *fd : targetfd, target, remount_flags, cleared_flags, data, err);
 
   if (*fd < 0)
     {
@@ -2126,7 +2143,7 @@ schedule_or_do_remount (libcrun_container_t *container, int *fd, int targetfd,
     }
 
   /* The remount owns the fd.  */
-  r = make_remount (get_and_reset (fd), target, remount_flags, data, get_private_data (container)->remounts);
+  r = make_remount (get_and_reset (fd), target, remount_flags, cleared_flags, data, get_private_data (container)->remounts);
   get_private_data (container)->remounts = r;
 
   return 0;
@@ -2137,8 +2154,9 @@ schedule_or_do_remount (libcrun_container_t *container, int *fd, int targetfd,
    It is not modified on errors.  */
 static int
 do_mount_get_fd (libcrun_container_t *container, const char *source, int targetfd,
-                 const char *target, const char *fstype, unsigned long mountflags, const void *data,
-                 int extra_flags, int *mountfd, libcrun_error_t *err)
+                 const char *target, const char *fstype, unsigned long mountflags,
+                 unsigned long cleared_flags, const void *data, int extra_flags, int *mountfd,
+                 libcrun_error_t *err)
 {
   cleanup_free char *data_with_label = NULL;
   const char *data_without_label = data;
@@ -2337,7 +2355,7 @@ do_mount_get_fd (libcrun_container_t *container, const char *source, int targetf
   if (needs_remount && ! (extra_flags & MOUNT_NO_REMOUNT))
     {
       ret = schedule_or_do_remount (container, &fd, targetfd, target,
-                                    single_instance, mountflags, data, extra_flags, err);
+                                    single_instance, mountflags, cleared_flags, data, extra_flags, err);
       if (UNLIKELY (ret < 0))
         return ret;
     }
@@ -2353,7 +2371,7 @@ do_mount (libcrun_container_t *container, const char *source, int targetfd,
           const char *target, const char *fstype, unsigned long mountflags, const void *data,
           int extra_flags, libcrun_error_t *err)
 {
-  return do_mount_get_fd (container, source, targetfd, target, fstype, mountflags, data, extra_flags, NULL, err);
+  return do_mount_get_fd (container, source, targetfd, target, fstype, mountflags, 0, data, extra_flags, NULL, err);
 }
 
 static void
@@ -2448,7 +2466,7 @@ do_mount_cgroup_systemd_v1 (libcrun_container_t *container, const char *source, 
   mountflags = mountflags & ~MS_BIND;
 
   /* Get a reference to the newly created cgroup directory.  */
-  ret = do_mount_get_fd (container, source, targetfd, target, "tmpfs", mountflags, "size=1024k", LABEL_NONE,
+  ret = do_mount_get_fd (container, source, targetfd, target, "tmpfs", mountflags, 0, "size=1024k", LABEL_NONE,
                          &tmpfsdirfd, err);
   if (UNLIKELY (ret < 0))
     return ret;
@@ -2482,7 +2500,7 @@ do_mount_cgroup_v1 (libcrun_container_t *container, const char *source, int targ
   cleanup_close int tmpfsdirfd = -1;
   char *saveptr = NULL;
 
-  ret = do_mount_get_fd (container, source, targetfd, target, "tmpfs", mountflags & ~MS_RDONLY, "size=1024k",
+  ret = do_mount_get_fd (container, source, targetfd, target, "tmpfs", mountflags & ~MS_RDONLY, 0, "size=1024k",
                          LABEL_MOUNT, &tmpfsdirfd, err);
   if (UNLIKELY (ret < 0))
     return ret;
@@ -2603,7 +2621,7 @@ do_mount_cgroup_v1 (libcrun_container_t *container, const char *source, int targ
     {
       cleanup_close int fd = -1;
 
-      ret = schedule_or_do_remount (container, &fd, targetfd, target, false, mountflags, NULL,
+      ret = schedule_or_do_remount (container, &fd, targetfd, target, false, mountflags, 0, NULL,
                                     MOUNT_NO_DEFERRED_REMOUNT, err);
       if (UNLIKELY (ret < 0))
         return ret;
@@ -2831,7 +2849,7 @@ libcrun_create_dev (libcrun_container_t *container, int devfd, int srcfd,
                     return rel_dev ? crun_make_error (err, errno, "openat `%s`", device->path) : mountedfd;
 
                   return do_remount (container, mountedfd, normalized_path, MS_REMOUNT | MS_BIND | MS_NOSUID | MS_NOEXEC,
-                                     NULL, err);
+                                     0, NULL, err);
                 }
             }
           else
@@ -3425,26 +3443,13 @@ get_mount_label_how (const char *type, bool is_sysfs_or_proc)
   return LABEL_MOUNT;
 }
 
-/* The kernel does not let a mount inherited from a more privileged mount
-   namespace lose its ro, nosuid, nodev and noexec flags in a user
-   namespace.  The bind mounts prepared from the host are not subject to
-   that, so, for a container with a user namespace, return the flags of
-   SOURCE that are to be kept, i.e. those not explicitly cleared by the
-   mount options.  */
+/* Return the ro, nosuid, nodev and noexec flags explicitly cleared by the
+   mount options of MOUNT, e.g. by "rw" or "suid".  */
 static unsigned long
-get_bind_mount_locked_flags (int source_mountfd, const char *source, runtime_spec_schema_defs_mount *mount)
+get_mount_cleared_flags (runtime_spec_schema_defs_mount *mount)
 {
   unsigned long cleared = 0;
-  struct statfs sfs;
   size_t i;
-  int ret;
-
-  if (source_mountfd >= 0)
-    ret = fstatfs (source_mountfd, &sfs);
-  else
-    ret = statfs (source, &sfs);
-  if (UNLIKELY (ret < 0))
-    return 0;
 
   for (i = 0; i < mount->options_len; i++)
     {
@@ -3463,7 +3468,29 @@ get_bind_mount_locked_flags (int source_mountfd, const char *source, runtime_spe
         cleared &= ~prop->flags;
     }
 
-  return sfs.f_flags & (MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC) & ~cleared;
+  return cleared & (MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC);
+}
+
+/* The kernel does not let a mount inherited from a more privileged mount
+   namespace lose its ro, nosuid, nodev and noexec flags in a user
+   namespace.  The bind mounts prepared from the host are not subject to
+   that, so, for a container with a user namespace, return the flags of
+   SOURCE that are to be kept, i.e. those not explicitly cleared by the
+   mount options.  */
+static unsigned long
+get_bind_mount_locked_flags (int source_mountfd, const char *source, runtime_spec_schema_defs_mount *mount)
+{
+  struct statfs sfs;
+  int ret;
+
+  if (source_mountfd >= 0)
+    ret = fstatfs (source_mountfd, &sfs);
+  else
+    ret = statfs (source, &sfs);
+  if (UNLIKELY (ret < 0))
+    return 0;
+
+  return sfs.f_flags & (MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC) & ~get_mount_cleared_flags (mount);
 }
 
 /* If PATH is lexically inside the container rootfs ROOTFS, return the part
@@ -3515,6 +3542,7 @@ process_single_mount (libcrun_container_t *container, const char *rootfs,
   bool is_sysfs_or_proc;
   uint64_t rec_clear = 0;
   uint64_t rec_set = 0;
+  unsigned long cleared_flags = 0;
   int remount_how = 0;
   int ret;
 
@@ -3530,7 +3558,7 @@ process_single_mount (libcrun_container_t *container, const char *rootfs,
       size_t j;
 
       for (j = 0; j < mount->options_len; j++)
-        flags |= get_mount_flags_or_option (mount->options[j], flags, &extra_flags, &data, &rec_clear, &rec_set);
+        flags = get_mount_flags_or_option (mount->options[j], flags, &extra_flags, &data, &rec_clear, &rec_set);
     }
 
   if (type == NULL && (flags & MS_BIND) == 0)
@@ -3571,6 +3599,8 @@ process_single_mount (libcrun_container_t *container, const char *rootfs,
          be remounted.  */
       if (! has_mount_flag_options (mount))
         remount_how = MOUNT_NO_REMOUNT;
+      else
+        cleared_flags = get_mount_cleared_flags (mount) & ~(flags | rec_set);
 
       if (path_is_slash_dev (mount->destination))
         get_private_data (container)->mount_dev_from_host = true;
@@ -3742,7 +3772,8 @@ process_single_mount (libcrun_container_t *container, const char *rootfs,
              source), in which case remaining_flags might be empty.  */
           if (remaining_flags || has_mount_flag_options (mount))
             {
-              ret = do_mount (container, NULL, source_mountfd, target, NULL, remaining_flags, data, LABEL_NONE | remount_how, err);
+              ret = do_mount_get_fd (container, NULL, source_mountfd, target, NULL, remaining_flags, cleared_flags,
+                                     data, LABEL_NONE | remount_how, NULL, err);
               if (UNLIKELY (ret < 0))
                 return ret;
             }
@@ -3804,7 +3835,8 @@ process_single_mount (libcrun_container_t *container, const char *rootfs,
         {
           int extra_flags = get_mount_label_how (type, is_sysfs_or_proc) | remount_how;
 
-          ret = do_mount_get_fd (container, source, targetfd, target, type, flags, data, extra_flags, &mountfd, err);
+          ret = do_mount_get_fd (container, source, targetfd, target, type, flags, cleared_flags, data, extra_flags,
+                                 &mountfd, err);
           if (UNLIKELY (ret < 0))
             return ret;
         }
@@ -3891,7 +3923,7 @@ libcrun_container_do_bind_mount (libcrun_container_t *container, char *mount_sou
       size_t j;
 
       for (j = 0; j < mount_options_len; j++)
-        flags |= get_mount_flags_or_option (mount_options[j], flags, &extra_flags, &data, &rec_clear, &rec_set);
+        flags = get_mount_flags_or_option (mount_options[j], flags, &extra_flags, &data, &rec_clear, &rec_set);
     }
 
   if (path_is_slash_dev (mount_destination))
@@ -4241,7 +4273,7 @@ libcrun_set_mounts (struct container_entrypoint_s *entrypoint_args, libcrun_cont
       if (UNLIKELY (fd < 0))
         return crun_make_error (err, errno, "dup fd for `%s`", rootfs);
 
-      r = make_remount (fd, rootfs, remount_flags, NULL, get_private_data (container)->remounts);
+      r = make_remount (fd, rootfs, remount_flags, 0, NULL, get_private_data (container)->remounts);
       get_private_data (container)->remounts = r;
     }
 
@@ -4472,9 +4504,9 @@ open_mount_of_type (libcrun_container_t *container,
   fstype = mount->type;
 
   for (j = 0; j < mount->options_len; j++)
-    mnt_flags |= get_mount_flags_or_option (mount->options[j],
-                                            mnt_flags, &mnt_extra, &mnt_data,
-                                            &mnt_rec_clear, &mnt_rec_set);
+    mnt_flags = get_mount_flags_or_option (mount->options[j],
+                                           mnt_flags, &mnt_extra, &mnt_data,
+                                           &mnt_rec_clear, &mnt_rec_set);
 
   if (def->linux && def->linux->mount_label)
     {
@@ -4826,9 +4858,9 @@ setup_mount_namespace (libcrun_container_t *container, bool no_pivot, char **roo
           size_t j;
 
           for (j = 0; j < def->mounts[i]->options_len; j++)
-            mnt_flags |= get_mount_flags_or_option (def->mounts[i]->options[j],
-                                                    mnt_flags, &mnt_extra, &mnt_data,
-                                                    &mnt_rec_clear, &mnt_rec_set);
+            mnt_flags = get_mount_flags_or_option (def->mounts[i]->options[j],
+                                                   mnt_flags, &mnt_extra, &mnt_data,
+                                                   &mnt_rec_clear, &mnt_rec_set);
 
           if (mnt_extra & OPTION_COPY_SYMLINK)
             {
@@ -9503,7 +9535,7 @@ get_runtime_mount_flags (libcrun_container_t *container, runtime_spec_schema_def
     return get_default_flags (container, mount->destination, &data);
 
   for (j = 0; j < mount->options_len; j++)
-    flags |= get_mount_flags_or_option (mount->options[j], flags, &extra_flags, &data, rec_clear, rec_set);
+    flags = get_mount_flags_or_option (mount->options[j], flags, &extra_flags, &data, rec_clear, rec_set);
 
   return flags;
 }
