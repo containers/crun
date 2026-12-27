@@ -1460,6 +1460,9 @@ def test_bind_mount_flags():
             # Setting an atime flag resets the others, like mount(2) does.
             ("rw,noatime", ["bind", "relatime"], ["relatime"], ["noatime"]),
             ("rw,noatime", ["bind", "nodiratime"], ["nodiratime", "relatime"], ["noatime"]),
+            # The last of conflicting options wins.
+            ("ro,nosuid,nodev,noexec", ["bind", "ro", "rw", "nosuid", "suid"], ["rw"], ["ro", "nosuid"]),
+            ("ro,nosuid,nodev,noexec", ["bind", "rw", "ro", "suid", "nosuid"], ["ro", "nosuid"], ["rw"]),
         ]
         for source_flags, options, must_set, must_clear in cases:
             # Set the per-mount flags only, so they can be cleared by a bind mount.
@@ -1493,6 +1496,188 @@ def test_bind_mount_flags():
             subprocess.call(["umount", source_dir])
         shutil.rmtree(source_dir)
 
+    return 0
+
+
+def helper_bind_mount_clear_locked_flag(source, cases, preexec_fn=None):
+    for options, must_fail in cases:
+        conf = base_config()
+        add_all_namespaces(conf, userns=True)
+        conf['process']['args'] = ['/init', 'true']
+        conf['mounts'].append({"destination": "/foo", "type": "bind", "source": source, "options": options})
+        try:
+            run_and_get_output(conf, preexec_fn=preexec_fn)
+            failed = False
+        except subprocess.CalledProcessError as e:
+            if b"cannot clear locked mount flags" not in e.output:
+                logger.info("options %s: unexpected error: %s", options, e.output)
+                return -1
+            failed = True
+        if failed != must_fail:
+            logger.info("options %s: failed=%s, expected %s", options, failed, must_fail)
+            return -1
+    return 0
+
+
+def test_bind_mount_clear_locked_flag():
+    """In a user namespace, the nosuid flag of /proc is locked: clearing it
+    must fail instead of being silently ignored."""
+    if not is_rootless():
+        return (77, "requires a user namespace")
+    if not os.statvfs("/proc").f_flag & os.ST_NOSUID:
+        return (77, "/proc is not nosuid")
+    return helper_bind_mount_clear_locked_flag("/proc", [
+        (["rbind", "suid"], True),
+        (["rbind", "nosuid", "suid"], True),
+        (["rbind", "suid", "nosuid"], False),
+    ])
+
+
+def helper_lock_mount_flags(source_dir, locked_flags, flags=None):
+    """Return a preexec_fn that mounts a tmpfs with LOCKED_FLAGS on SOURCE_DIR and
+    enters a user namespace where they are locked.  FLAGS, if specified, are the
+    flags set from there, so the ones not in LOCKED_FLAGS are not locked."""
+    uid, gid = os.geteuid(), os.getegid()
+
+    def unshare_userns(uid, gid):
+        os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNS)
+        for name, content in [("setgroups", "deny"), ("uid_map", "0 %d 1" % uid), ("gid_map", "0 %d 1" % gid)]:
+            with open("/proc/self/" + name, "w") as f:
+                f.write(content)
+
+    def lock_source():
+        # The flags of the mounts done in the first user namespace are locked
+        # in the second one.
+        unshare_userns(uid, gid)
+        subprocess.check_call(["mount", "-t", "tmpfs", "tmpfs", source_dir])
+        subprocess.check_call(["mount", "-o", "remount,bind," + locked_flags, source_dir])
+        unshare_userns(0, 0)
+        if flags is not None:
+            subprocess.check_call(["mount", "-o", "remount,bind," + flags, source_dir])
+
+    return lock_source
+
+
+def check_nested_userns():
+    if not hasattr(os, 'unshare'):
+        return (77, "requires os.unshare (Python 3.12)")
+    if subprocess.call(["unshare", "-rm", "unshare", "-rm", "true"], stderr=subprocess.DEVNULL) != 0:
+        return (77, "cannot create nested user namespaces")
+    return None
+
+
+def test_bind_mount_clear_locked_ro():
+    """Clearing the locked ro flag of a bind mount source must fail, also when
+    the options set it before clearing it."""
+    skip = check_nested_userns()
+    if skip:
+        return skip
+
+    source_dir = os.path.join(get_tests_root(), "locked-ro")
+    os.makedirs(source_dir)
+
+    cases = [
+        (["bind", "rw"], True),
+        (["bind", "ro", "rw"], True),
+        (["bind", "rw", "ro"], False),
+    ]
+    if is_mount_setattr_available():
+        # The recursive options are applied last, so the mount is still ro.
+        cases.append((["bind", "rro", "rw"], False))
+    return helper_bind_mount_clear_locked_flag(source_dir, cases, preexec_fn=helper_lock_mount_flags(source_dir, "ro"))
+
+
+def test_bind_mount_locked_flags_fallback():
+    """In an existing user namespace, the locked flags which are not mentioned by
+    the mount options are kept, and clearing explicitly a locked flag fails."""
+    skip = check_nested_userns()
+    if skip:
+        return skip
+
+    source_dir = os.path.join(get_tests_root(), "locked-flags")
+    os.makedirs(source_dir)
+
+    locked_error = "remount `foo`: cannot clear locked mount flags: Operation not permitted"
+    generic_error = "remount `foo`: Operation not permitted"
+    # (locked flags, flags set later, options, expected flags or error)
+    cases = [
+        ("nosuid", "ro,nosuid", ["bind", "rw"], {"rw", "nosuid"}),
+        ("nosuid", "ro,nosuid", ["bind", "ro", "rw"], {"rw", "nosuid"}),
+        ("nosuid", "ro,nosuid", ["bind", "rw", "relatime"], {"rw", "nosuid"}),
+        ("nosuid,nodev", "ro,nosuid,nodev,noexec", ["bind", "rw", "exec"], {"rw", "nosuid", "nodev"}),
+        ("nosuid", "ro,nosuid", ["bind", "rw", "suid"], locked_error),
+        ("nosuid", "ro,nosuid", ["bind", "rw", "noatime"], generic_error),
+        ("nosuid", None, ["bind", "suid"], locked_error),
+        ("ro", None, ["bind", "rw"], locked_error),
+        ("ro,nosuid", None, ["bind", "rw"], locked_error),
+        ("nosuid", None, ["bind", "suid", "relatime"], locked_error),
+        ("nosuid,strictatime", None, ["bind", "suid", "strictatime"], locked_error),
+        ("ro", None, ["bind", "rw", "relatime"], locked_error),
+        ("ro,nosuid", None, ["bind", "rw", "nosuid", "relatime"], locked_error),
+        ("ro,nosuid", None, ["bind", "nosuid"], {"ro", "nosuid"}),
+        ("ro,nosuid", None, ["bind", "nodev"], {"ro", "nosuid", "nodev"}),
+        ("ro", None, ["bind", "relatime"], {"ro"}),
+        ("ro", "ro,nosuid", ["bind", "suid"], {"ro"}),
+    ]
+    for locked_flags, source_flags, options, expected in cases:
+        conf = base_config()
+        add_all_namespaces(conf)
+        conf['process']['args'] = ['/init', 'cat', '/proc/self/mounts']
+        conf['mounts'].append({"destination": "/foo", "type": "bind", "source": source_dir, "options": options})
+        try:
+            out, _ = run_and_get_output(conf, preexec_fn=helper_lock_mount_flags(source_dir, locked_flags, source_flags))
+        except subprocess.CalledProcessError as e:
+            out = e.output.decode()
+            ok = isinstance(expected, str) and expected in out
+        else:
+            fields = [line.split() for line in out.split("\n")]
+            flags = [set(f[3].split(",")) for f in fields if len(f) > 3 and f[1] == "/foo"]
+            ok = len(flags) == 1 and flags[0] & {"ro", "rw", "nosuid", "nodev", "noexec"} == expected
+        if not ok:
+            logger.info("locked %s, source %s, options %s: expected %s, got: %s",
+                        locked_flags, source_flags, options, expected, out)
+            return -1
+    return 0
+
+
+def test_mount_options_order():
+    """The last of conflicting mount options wins, and the other options do
+    not affect the flags set before them."""
+    # (options, flags which must be set, flags which must be cleared)
+    cases = [(["ro", "size=1024k", "nosuid"], ["ro", "nosuid", "size=1024k"], ["rw"])]
+    for flag, clear in [("ro", "rw"), ("nosuid", "suid"), ("nodev", "dev"), ("noexec", "exec"), ("sync", "async")]:
+        cases.append(([flag, clear], [], [flag]))
+        cases.append(([clear, flag], [flag], []))
+    cases += [
+        (["sync", "async", "sync"], ["sync"], []),
+        (["async", "sync", "async"], [], ["sync"]),
+        (["sync", "size=1024k", "async"], ["size=1024k"], ["sync"]),
+        (["sync", "dirsync", "async"], ["dirsync"], ["sync"]),
+    ]
+    if is_mount_setattr_available():
+        cases += [
+            (["rsync", "rasync"], [], ["sync"]),
+            (["rasync", "rsync"], ["sync"], []),
+            (["sync", "rasync"], [], ["sync"]),
+            (["rsync", "async"], [], ["sync"]),
+        ]
+    for options, must_set, must_clear in cases:
+        conf = base_config()
+        add_all_namespaces(conf)
+        conf['process']['args'] = ['/init', 'cat', '/proc/self/mounts']
+        conf['mounts'].append({"destination": "/foo", "type": "tmpfs", "source": "tmpfs", "options": options})
+        out, _ = run_and_get_output(conf, hide_stderr=True)
+        flags = None
+        for line in out.split("\n"):
+            fields = line.split()
+            if len(fields) > 3 and fields[1] == "/foo":
+                flags = fields[3].split(",")
+        if flags is None:
+            logger.info("options %s: /foo not found in %s", options, out)
+            return -1
+        if not set(must_set) <= set(flags) or set(must_clear) & set(flags):
+            logger.info("options %s: unexpected flags %s", options, flags)
+            return -1
     return 0
 
 
@@ -2283,6 +2468,10 @@ all_tests = {
     "mount-idmapped-mounts" : test_idmapped_mounts,
     "mount-idmapped-mounts-without-userns" : test_idmapped_mounts_without_userns,
     "mount-bind-flags" : test_bind_mount_flags,
+    "mount-bind-clear-locked-flag" : test_bind_mount_clear_locked_flag,
+    "mount-bind-clear-locked-ro" : test_bind_mount_clear_locked_ro,
+    "mount-bind-locked-flags-fallback" : test_bind_mount_locked_flags_fallback,
+    "mount-options-order" : test_mount_options_order,
     "mount-idmapped-mounts-symlink" : test_userns_bind_mount_symlink,
     "mount-linux-readonly-should-inherit-flags": test_mount_readonly_should_inherit_options_from_parent,
     "proc-linux-readonly-should-inherit-flags": test_proc_readonly_should_inherit_options_from_parent,
