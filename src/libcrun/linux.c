@@ -5593,6 +5593,15 @@ read_caps (unsigned long caps[2], char **values, size_t len, libcrun_error_t *er
   for (i = 0; i < len; i++)
     {
       cap_value_t cap;
+      const char *p;
+
+      for (p = values[i]; *p != '\0'; p++)
+        {
+          if (! ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z')
+                 || (*p >= '0' && *p <= '9') || *p == '_'))
+            return crun_make_error (err, 0, "unknown capability `%s`", values[i]);
+        }
+
       if (cap_from_name (values[i], &cap) < 0)
         return crun_make_error (err, 0, "unknown capability `%s`", values[i]);
 
