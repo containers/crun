@@ -286,6 +286,7 @@ def test_seccomp_kill_action():
     }
 
     conf['process']['args'] = ['/init', 'true']
+    conf['process']['rlimits'] = [{'type': 'RLIMIT_CORE', 'soft': 0, 'hard': 0}]
 
     try:
         out, _ = run_and_get_output(conf, hide_stderr=True)
