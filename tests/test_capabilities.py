@@ -57,18 +57,28 @@ def test_some_caps():
     return 0
 
 def test_unknown_caps():
-    conf = base_config()
-    conf['process']['args'] = ['/init', 'cat', '/proc/self/status']
-    add_all_namespaces(conf)
-    conf['process']['capabilities'] = {}
-    for i in ['bounding', 'effective', 'inheritable', 'permitted', 'ambient']:
-        conf['process']['capabilities'][i] = ['CAP_UNKNOWN', 'UNKNOWN_CAP']
-    try:
-        run_and_get_output(conf, hide_stderr=True)
-        logger.info("unknown caps should be rejected")
-        return -1
-    except subprocess.CalledProcessError:
-        return 0
+    # Each name must be tested on its own: a valid prefix followed by
+    # trailing characters (e.g. CAP_CHOWN/bad) used to be accepted as
+    # the valid capability.
+    for cap in ['CAP_UNKNOWN', 'UNKNOWN_CAP', 'CAP_CHOWN/bad',
+                'CAP_CHOWN ', 'CAP_CHOWN.', 'CAP_CHOWN-',
+                'CAP_CHOWN\n', 'CAP_CHOWN\t']:
+        conf = base_config()
+        conf['process']['args'] = ['/init', 'true']
+        add_all_namespaces(conf)
+        conf['process']['capabilities'] = {}
+        for i in ['bounding', 'effective', 'inheritable', 'permitted', 'ambient']:
+            conf['process']['capabilities'][i] = [cap]
+        try:
+            run_and_get_output(conf)
+            logger.info("capability %r should be rejected" % cap)
+            return -1
+        except subprocess.CalledProcessError as e:
+            expected = f"unknown capability `{cap}`".encode()
+            if e.returncode < 0 or expected not in (e.output or b""):
+                logger.error("unexpected error for %r: %r", cap, e.output)
+                return -1
+    return 0
 
 def test_new_privs():
     conf = base_config()
