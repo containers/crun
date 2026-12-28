@@ -62,13 +62,21 @@ def _get_criu_version():
     return version
 
 
-def _check_cr_requirements(min_criu_version=0):
+def _criu_can_track_mem():
+    ret = subprocess.run(["criu", "check", "--feature", "mem_dirty_track"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return ret.returncode == 0
+
+
+def _check_cr_requirements(min_criu_version=0, mem_track=False):
     if is_rootless():
         return 77, "CRIU requires root"
     if 'CRIU' not in get_crun_feature_string():
         return 77, "crun built without CRIU support"
     if min_criu_version and _get_criu_version() < min_criu_version:
         return 77, "old CRIU version (need >= %d)" % min_criu_version
+    if mem_track and not _criu_can_track_mem():
+        return 77, "CRIU memory tracking not supported"
 
     return None
 
@@ -242,7 +250,7 @@ def test_cr_restore_forward_signal():
 
 
 def test_cr_pre_dump():
-    if r := _check_cr_requirements(min_criu_version=31700):
+    if r := _check_cr_requirements(min_criu_version=31700, mem_track=True):
         return r
 
     has_pre_dump = False
@@ -370,7 +378,7 @@ def _has_pages_img(path):
 
 def test_cr_pre_dump_page_server():
     # libcriu < 4.3 can't set the page server address without lazy pages.
-    if r := _check_cr_requirements(min_criu_version=40300):
+    if r := _check_cr_requirements(min_criu_version=40300, mem_track=True):
         return r
 
     if "pre-dump" not in run_crun_command(["checkpoint", "--help"]):
