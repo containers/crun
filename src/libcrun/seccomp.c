@@ -460,8 +460,8 @@ libcrun_apply_seccomp (int infd, int listener_receiver_fd, const char *receiver_
   ret = syscall_seccomp (SECCOMP_SET_MODE_FILTER, flags, &seccomp_filter);
   if (UNLIKELY (ret < 0))
     {
-      /* If any of the flags is not supported, try again without specifying them:  */
-      if (errno == EINVAL && listener_receiver_fd < 0)
+      /* If the default flag is not supported, try again without specifying it:  */
+      if (errno == EINVAL && seccomp_flags == NULL && listener_receiver_fd < 0)
         ret = syscall_seccomp (SECCOMP_SET_MODE_FILTER, 0, &seccomp_filter);
       if (UNLIKELY (ret < 0))
         return crun_make_error (err, errno, "seccomp (SECCOMP_SET_MODE_FILTER)");
