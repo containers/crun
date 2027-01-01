@@ -432,7 +432,7 @@ int safe_write (int fd, const char *fname, const void *buf, size_t count, libcru
 
 int append_paths (char **out, libcrun_error_t *err, ...) __attribute__ ((sentinel));
 
-int str2sig (const char *name);
+int libcrun_str2sig (const char *name);
 
 int base64_decode (const char *iptr, size_t isize, char *optr, size_t osize, size_t *nbytes);
 int has_suffix (const char *source, const char *suffix);
