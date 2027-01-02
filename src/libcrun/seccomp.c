@@ -23,6 +23,9 @@
 #include "linux.h"
 #include "utils.h"
 #include <string.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <sched.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -980,22 +983,47 @@ libcrun_generate_seccomp (struct libcrun_seccomp_gen_ctx_s *gen_ctx, libcrun_err
 
       for (j = 0; j < seccomp->syscalls[i]->names_len; j++)
         {
-          int syscall = seccomp_syscall_resolve_name (seccomp->syscalls[i]->names[j]);
+          int syscall;
+          const char *name = seccomp->syscalls[i]->names[j];
+          char *endptr;
+          long syscall_num;
 
-          if (UNLIKELY (syscall == __NR_SCMP_ERROR))
+          if (UNLIKELY (name == NULL))
             {
               if (gen_ctx->options & LIBCRUN_SECCOMP_FAIL_UNKNOWN_SYSCALL)
-                return crun_make_error (err, 0, "invalid seccomp syscall `%s`", seccomp->syscalls[i]->names[j]);
+                return crun_make_error (err, 0, "invalid seccomp syscall (null)");
 
-              libcrun_warning ("unknown seccomp syscall `%s` ignored", seccomp->syscalls[i]->names[j]);
+              libcrun_warning ("null seccomp syscall ignored");
               continue;
+            }
+
+          /* Try to parse as a numeric syscall identifier first.  */
+          errno = 0;
+          syscall_num = strtol (name, &endptr, 10);
+          if (endptr != name && *endptr == '\0' && errno == 0 && syscall_num >= 0 && syscall_num <= INT_MAX)
+            {
+              syscall = (int) syscall_num;
+            }
+          else
+            {
+              /* Not a valid number, try name resolution.  */
+              syscall = seccomp_syscall_resolve_name (name);
+
+              if (UNLIKELY (syscall == __NR_SCMP_ERROR))
+                {
+                  if (gen_ctx->options & LIBCRUN_SECCOMP_FAIL_UNKNOWN_SYSCALL)
+                    return crun_make_error (err, 0, "invalid seccomp syscall `%s`", name);
+
+                  libcrun_warning ("unknown seccomp syscall `%s` ignored", name);
+                  continue;
+                }
             }
 
           if (seccomp->syscalls[i]->args == NULL)
             {
               ret = seccomp_rule_add (ctx, action, syscall, 0);
               if (UNLIKELY (ret < 0))
-                return crun_make_error (err, -ret, "seccomp_rule_add `%s`", seccomp->syscalls[i]->names[j]);
+                return crun_make_error (err, -ret, "seccomp_rule_add `%s`", name);
             }
           else
             {
