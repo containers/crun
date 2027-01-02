@@ -1259,6 +1259,7 @@ dev_write_table (int map_fd, int cgroup_fd, const struct dev_rules *table, libcr
 {
   struct bpf_cgroup_storage_key key;
   union bpf_attr attr;
+  unsigned int delay_ms;
   int ret;
 
   ret = dev_storage_key (cgroup_fd, &key, err);
@@ -1270,6 +1271,13 @@ dev_write_table (int map_fd, int cgroup_fd, const struct dev_rules *table, libcr
   attr.key = ptr_to_u64 (&key);
   attr.value = ptr_to_u64 (table);
   ret = bpf (BPF_MAP_UPDATE_ELEM, &attr, sizeof (attr));
+  /* The kernel allocates the new value with GFP_NOWAIT, so the update can fail with ENOMEM under memory
+     pressure.  Give the kernel some time to reclaim and try again.  */
+  for (delay_ms = 1; ret < 0 && errno == ENOMEM && delay_ms <= 1024; delay_ms *= 2)
+    {
+      usleep (delay_ms * 1000);
+      ret = bpf (BPF_MAP_UPDATE_ELEM, &attr, sizeof (attr));
+    }
   if (UNLIKELY (ret < 0))
     return crun_make_error (err, errno, "bpf set device rules");
   return 0;
