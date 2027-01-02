@@ -903,32 +903,16 @@ libcrun_cgroup_pause_unpause_path (const char *cgroup_path, const bool pause, li
   return libcrun_cgroup_pause_unpause_with_mode (cgroup_path, cgroup_mode, pause, err);
 }
 
-/* Fail if the cgroup at CGROUP_PATH exists and is frozen: a process in a
-   frozen cgroup cannot make any progress, so the container creation would
-   hang forever.  */
-int
-libcrun_cgroup_ensure_not_frozen (const char *cgroup_path, libcrun_error_t *err)
+/* Return 1 if the file NAME of the cgroup at CGROUP_PATH contains NEEDLE,
+   and 0 if it does not, or there is no such file.  */
+static int
+cgroup_file_contains (const char *root, const char *cgroup_path, const char *name, const char *needle, libcrun_error_t *err)
 {
   cleanup_free char *content = NULL;
   cleanup_free char *path = NULL;
-  const char *frozen;
-  int cgroup_mode;
   int ret;
 
-  cgroup_mode = libcrun_get_cgroup_mode (err);
-  if (UNLIKELY (cgroup_mode < 0))
-    return cgroup_mode;
-
-  if (cgroup_mode == CGROUP_MODE_UNIFIED)
-    {
-      frozen = "1";
-      ret = append_paths (&path, err, CGROUP_ROOT, cgroup_path, "cgroup.freeze", NULL);
-    }
-  else
-    {
-      frozen = "FROZEN";
-      ret = append_paths (&path, err, CGROUP_ROOT "/freezer", cgroup_path, "freezer.state", NULL);
-    }
+  ret = append_paths (&path, err, root, cgroup_path, name, NULL);
   if (UNLIKELY (ret < 0))
     return ret;
 
@@ -944,7 +928,36 @@ libcrun_cgroup_ensure_not_frozen (const char *cgroup_path, libcrun_error_t *err)
       return ret;
     }
 
-  if (strstr (content, frozen))
+  return strstr (content, needle) != NULL;
+}
+
+/* Fail if the cgroup at CGROUP_PATH exists and is frozen: a process in a
+   frozen cgroup cannot make any progress, so the container creation would
+   hang forever.  */
+int
+libcrun_cgroup_ensure_not_frozen (const char *cgroup_path, libcrun_error_t *err)
+{
+  int cgroup_mode;
+  int ret;
+
+  cgroup_mode = libcrun_get_cgroup_mode (err);
+  if (UNLIKELY (cgroup_mode < 0))
+    return cgroup_mode;
+
+  if (cgroup_mode == CGROUP_MODE_UNIFIED)
+    {
+      ret = cgroup_file_contains (CGROUP_ROOT, cgroup_path, "cgroup.freeze", "1", err);
+      /* cgroup.freeze does not tell if an ancestor is frozen, while
+         cgroup.events does, once the cgroup is fully frozen.  */
+      if (ret == 0)
+        ret = cgroup_file_contains (CGROUP_ROOT, cgroup_path, "cgroup.events", "frozen 1", err);
+    }
+  else
+    ret = cgroup_file_contains (CGROUP_ROOT "/freezer", cgroup_path, "freezer.state", "FROZEN", err);
+  if (UNLIKELY (ret < 0))
+    return ret;
+
+  if (ret)
     return crun_make_error (err, 0, "container's cgroup unexpectedly frozen");
 
   return 0;

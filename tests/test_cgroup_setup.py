@@ -1701,6 +1701,24 @@ def test_cgroup_exec_frozen_subcgroup():
                 logger.info("exec %s into a frozen cgroup returned %d: %s", args, ret.returncode, ret.stdout)
                 return -1
 
+        # A frozen ancestor is not seen in cgroup.freeze of the sub-cgroup.
+        write_cgroup_file('a/b/cgroup.freeze', '0')
+        write_cgroup_file('a/cgroup.freeze', '1')
+        for _ in range(100):
+            with open(os.path.join(host_cgroup_dir, 'a/b/cgroup.events')) as f:
+                if 'frozen 1' in f.read():
+                    break
+            time.sleep(0.1)
+        else:
+            logger.info("the sub-cgroup was not frozen by its parent")
+            return -1
+
+        for args in all_args:
+            ret = run_exec(args)
+            if ret.returncode == 0 or b'frozen' not in ret.stdout:
+                logger.info("exec %s into a cgroup with a frozen parent returned %d: %s", args, ret.returncode, ret.stdout)
+                return -1
+
         return 0
 
     except subprocess.TimeoutExpired:
