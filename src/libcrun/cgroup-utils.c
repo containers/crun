@@ -945,7 +945,13 @@ libcrun_cgroup_ensure_not_frozen (const char *cgroup_path, libcrun_error_t *err)
     return cgroup_mode;
 
   if (cgroup_mode == CGROUP_MODE_UNIFIED)
-    ret = cgroup_file_contains (CGROUP_ROOT, cgroup_path, "cgroup.freeze", "1", err);
+    {
+      ret = cgroup_file_contains (CGROUP_ROOT, cgroup_path, "cgroup.freeze", "1", err);
+      /* cgroup.freeze does not tell if an ancestor is frozen, while
+         cgroup.events does, once the cgroup is fully frozen.  */
+      if (ret == 0)
+        ret = cgroup_file_contains (CGROUP_ROOT, cgroup_path, "cgroup.events", "frozen 1", err);
+    }
   else
     ret = cgroup_file_contains (CGROUP_ROOT "/freezer", cgroup_path, "freezer.state", "FROZEN", err);
   if (UNLIKELY (ret < 0))
