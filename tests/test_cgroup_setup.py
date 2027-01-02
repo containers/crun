@@ -1701,6 +1701,15 @@ def test_cgroup_exec_frozen_subcgroup():
                 logger.info("exec %s into a frozen cgroup returned %d: %s", args, ret.returncode, ret.stdout)
                 return -1
 
+        write_cgroup_file('a/b/cgroup.freeze', '0')
+        write_cgroup_file('a/cgroup.freeze', '1')
+
+        for args in all_args:
+            ret = run_exec(args)
+            if ret.returncode == 0 or b'frozen' not in ret.stdout:
+                logger.info("exec %s into a hierarchically frozen cgroup returned %d: %s", args, ret.returncode, ret.stdout)
+                return -1
+
         return 0
 
     except subprocess.TimeoutExpired:
