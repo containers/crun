@@ -20,7 +20,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <libcrun/cgroup-internal.h>
+#include <libcrun/cgroup-utils.h>
 
 #include "tap.h"
 
@@ -270,6 +273,152 @@ test_read_proc_cgroup_selective ()
   return 0;
 }
 
+static int
+write_str_file (const char *path, const char *content)
+{
+  FILE *f = fopen (path, "w");
+  if (f == NULL)
+    return -1;
+  if (fputs (content, f) == EOF)
+    {
+      fclose (f);
+      return -1;
+    }
+  return fclose (f) == 0 ? 0 : -1;
+}
+
+static int
+test_ensure_not_frozen_v2_hierarchy ()
+{
+  char tmpl[] = "/tmp/crun-test-cgv2-XXXXXX";
+  char *root = mkdtemp (tmpl);
+  char p[512];
+  libcrun_error_t err = NULL;
+  int ret = -1;
+
+  if (root == NULL)
+    return -1;
+
+  snprintf (p, sizeof (p), "%s/ctr", root);
+  if (mkdir (p, 0755) < 0)
+    goto cleanup;
+  snprintf (p, sizeof (p), "%s/ctr/a", root);
+  if (mkdir (p, 0755) < 0)
+    goto cleanup;
+  snprintf (p, sizeof (p), "%s/ctr/a/b", root);
+  if (mkdir (p, 0755) < 0)
+    goto cleanup;
+
+  snprintf (p, sizeof (p), "%s/ctr/cgroup.freeze", root);
+  if (write_str_file (p, "0\n") < 0)
+    goto cleanup;
+  snprintf (p, sizeof (p), "%s/ctr/a/cgroup.freeze", root);
+  if (write_str_file (p, "0\n") < 0)
+    goto cleanup;
+  snprintf (p, sizeof (p), "%s/ctr/a/b/cgroup.freeze", root);
+  if (write_str_file (p, "0\n") < 0)
+    goto cleanup;
+  snprintf (p, sizeof (p), "%s/ctr/a/b/cgroup.events", root);
+  if (write_str_file (p, "populated 1\nfrozen 0\n") < 0)
+    goto cleanup;
+
+  if (libcrun_cgroup_ensure_not_frozen_root (root, CGROUP_MODE_UNIFIED, "/ctr/a/b", &err) < 0)
+    goto cleanup;
+
+  snprintf (p, sizeof (p), "%s/ctr/a/b/cgroup.events", root);
+  if (write_str_file (p, "populated 1\nfrozen 1\n") < 0)
+    goto cleanup;
+  if (libcrun_cgroup_ensure_not_frozen_root (root, CGROUP_MODE_UNIFIED, "/ctr/a/b", &err) >= 0)
+    goto cleanup;
+  crun_error_release (&err);
+
+  snprintf (p, sizeof (p), "%s/ctr/a/b/cgroup.events", root);
+  if (write_str_file (p, "populated 1\nfrozen 0\n") < 0)
+    goto cleanup;
+  snprintf (p, sizeof (p), "%s/ctr/a/cgroup.freeze", root);
+  if (write_str_file (p, "1\n") < 0)
+    goto cleanup;
+  if (libcrun_cgroup_ensure_not_frozen_root (root, CGROUP_MODE_UNIFIED, "/ctr/a/b", &err) >= 0)
+    goto cleanup;
+  crun_error_release (&err);
+
+  if (libcrun_cgroup_ensure_not_frozen_root (root, CGROUP_MODE_UNIFIED, "/ctr/a/b/crun-exec", &err) >= 0)
+    goto cleanup;
+  crun_error_release (&err);
+
+  ret = 0;
+
+cleanup:
+  crun_error_release (&err);
+  snprintf (p, sizeof (p), "%s/ctr/a/b/cgroup.events", root);
+  unlink (p);
+  snprintf (p, sizeof (p), "%s/ctr/a/b/cgroup.freeze", root);
+  unlink (p);
+  snprintf (p, sizeof (p), "%s/ctr/a/cgroup.freeze", root);
+  unlink (p);
+  snprintf (p, sizeof (p), "%s/ctr/cgroup.freeze", root);
+  unlink (p);
+  snprintf (p, sizeof (p), "%s/ctr/a/b", root);
+  rmdir (p);
+  snprintf (p, sizeof (p), "%s/ctr/a", root);
+  rmdir (p);
+  snprintf (p, sizeof (p), "%s/ctr", root);
+  rmdir (p);
+  rmdir (root);
+  return ret;
+}
+
+static int
+test_ensure_not_frozen_v1_states ()
+{
+  char tmpl[] = "/tmp/crun-test-cgv1-XXXXXX";
+  char *root = mkdtemp (tmpl);
+  char p[512];
+  libcrun_error_t err = NULL;
+  int ret = -1;
+
+  if (root == NULL)
+    return -1;
+
+  snprintf (p, sizeof (p), "%s/freezer", root);
+  if (mkdir (p, 0755) < 0)
+    goto cleanup;
+  snprintf (p, sizeof (p), "%s/freezer/ctr", root);
+  if (mkdir (p, 0755) < 0)
+    goto cleanup;
+
+  snprintf (p, sizeof (p), "%s/freezer/ctr/freezer.state", root);
+  if (write_str_file (p, "THAWED\n") < 0)
+    goto cleanup;
+  if (libcrun_cgroup_ensure_not_frozen_root (root, CGROUP_MODE_LEGACY, "/ctr", &err) < 0)
+    goto cleanup;
+
+  if (write_str_file (p, "FREEZING\n") < 0)
+    goto cleanup;
+  if (libcrun_cgroup_ensure_not_frozen_root (root, CGROUP_MODE_LEGACY, "/ctr", &err) >= 0)
+    goto cleanup;
+  crun_error_release (&err);
+
+  if (write_str_file (p, "FROZEN\n") < 0)
+    goto cleanup;
+  if (libcrun_cgroup_ensure_not_frozen_root (root, CGROUP_MODE_LEGACY, "/ctr/sub", &err) >= 0)
+    goto cleanup;
+  crun_error_release (&err);
+
+  ret = 0;
+
+cleanup:
+  crun_error_release (&err);
+  snprintf (p, sizeof (p), "%s/freezer/ctr/freezer.state", root);
+  unlink (p);
+  snprintf (p, sizeof (p), "%s/freezer/ctr", root);
+  rmdir (p);
+  snprintf (p, sizeof (p), "%s/freezer", root);
+  rmdir (p);
+  rmdir (root);
+  return ret;
+}
+
 int
 main ()
 {
@@ -281,6 +430,8 @@ main ()
   RUN_TEST (test_convert_shares_boundary);
   RUN_TEST (test_read_proc_cgroup_null_params);
   RUN_TEST (test_read_proc_cgroup_selective);
+  RUN_TEST (test_ensure_not_frozen_v2_hierarchy);
+  RUN_TEST (test_ensure_not_frozen_v1_states);
   print_tap_plan ();
   return 0;
 }

@@ -903,40 +903,23 @@ libcrun_cgroup_pause_unpause_path (const char *cgroup_path, const bool pause, li
   return libcrun_cgroup_pause_unpause_with_mode (cgroup_path, cgroup_mode, pause, err);
 }
 
-/* Fail if the cgroup at CGROUP_PATH exists and is frozen: a process in a
-   frozen cgroup cannot make any progress, so the container creation would
-   hang forever.  */
-int
-libcrun_cgroup_ensure_not_frozen (const char *cgroup_path, libcrun_error_t *err)
+static int
+check_cgroup_v2_frozen (const char *cgroup_root, const char *cgroup_path, bool check_events, bool is_ancestor,
+                        bool *checked_events, libcrun_error_t *err)
 {
   cleanup_free char *content = NULL;
   cleanup_free char *path = NULL;
-  const char *frozen;
-  int cgroup_mode;
   int ret;
 
-  cgroup_mode = libcrun_get_cgroup_mode (err);
-  if (UNLIKELY (cgroup_mode < 0))
-    return cgroup_mode;
-
-  if (cgroup_mode == CGROUP_MODE_UNIFIED)
-    {
-      frozen = "1";
-      ret = append_paths (&path, err, CGROUP_ROOT, cgroup_path, "cgroup.freeze", NULL);
-    }
-  else
-    {
-      frozen = "FROZEN";
-      ret = append_paths (&path, err, CGROUP_ROOT "/freezer", cgroup_path, "freezer.state", NULL);
-    }
+  ret = append_paths (&path, err, cgroup_root, cgroup_path, "cgroup.freeze", NULL);
   if (UNLIKELY (ret < 0))
     return ret;
 
   ret = read_all_file (path, &content, NULL, err);
   if (UNLIKELY (ret < 0))
     {
-      /* Either the cgroup does not exist yet, or there is no freezer.  */
-      if (crun_error_get_errno (err) == ENOENT)
+      int saved_errno = crun_error_get_errno (err);
+      if (saved_errno == ENOENT || (is_ancestor && (saved_errno == EACCES || saved_errno == EPERM)))
         {
           crun_error_release (err);
           return 0;
@@ -944,10 +927,123 @@ libcrun_cgroup_ensure_not_frozen (const char *cgroup_path, libcrun_error_t *err)
       return ret;
     }
 
-  if (strstr (content, frozen))
+  if (strstr (content, "1"))
+    return crun_make_error (err, 0, "container's cgroup unexpectedly frozen");
+
+  if (check_events)
+    {
+      free (path);
+      path = NULL;
+      free (content);
+      content = NULL;
+
+      ret = append_paths (&path, err, cgroup_root, cgroup_path, "cgroup.events", NULL);
+      if (UNLIKELY (ret < 0))
+        return ret;
+
+      ret = read_all_file (path, &content, NULL, err);
+      if (UNLIKELY (ret < 0))
+        {
+          int saved_errno = crun_error_get_errno (err);
+          if (saved_errno == ENOENT || (is_ancestor && (saved_errno == EACCES || saved_errno == EPERM)))
+            {
+              crun_error_release (err);
+              return 0;
+            }
+          return ret;
+        }
+
+      *checked_events = true;
+      if (strstr (content, "frozen 1"))
+        return crun_make_error (err, 0, "container's cgroup unexpectedly frozen");
+    }
+
+  return 0;
+}
+
+static int
+check_cgroup_v1_frozen (const char *cgroup_root, const char *cgroup_path, bool is_ancestor, libcrun_error_t *err)
+{
+  cleanup_free char *content = NULL;
+  cleanup_free char *path = NULL;
+  int ret;
+
+  ret = append_paths (&path, err, cgroup_root, "freezer", cgroup_path, "freezer.state", NULL);
+  if (UNLIKELY (ret < 0))
+    return ret;
+
+  ret = read_all_file (path, &content, NULL, err);
+  if (UNLIKELY (ret < 0))
+    {
+      int saved_errno = crun_error_get_errno (err);
+      if (saved_errno == ENOENT || (is_ancestor && (saved_errno == EACCES || saved_errno == EPERM)))
+        {
+          crun_error_release (err);
+          return 0;
+        }
+      return ret;
+    }
+
+  if (strstr (content, "FROZEN") || strstr (content, "FREEZING"))
     return crun_make_error (err, 0, "container's cgroup unexpectedly frozen");
 
   return 0;
+}
+
+int
+libcrun_cgroup_ensure_not_frozen_root (const char *cgroup_root, int cgroup_mode, const char *cgroup_path,
+                                       libcrun_error_t *err)
+{
+  cleanup_free char *cur = NULL;
+  bool is_ancestor = false;
+  bool checked_events = false;
+  int ret;
+
+  if (is_empty_string (cgroup_path))
+    return 0;
+
+  cur = xstrdup (cgroup_path);
+
+  for (;;)
+    {
+      size_t len = strlen (cur);
+      char *slash;
+
+      while (len > 0 && cur[len - 1] == '/')
+        cur[--len] = '\0';
+      if (len == 0)
+        break;
+
+      if (cgroup_mode == CGROUP_MODE_UNIFIED)
+        ret = check_cgroup_v2_frozen (cgroup_root, cur, ! checked_events, is_ancestor, &checked_events, err);
+      else
+        ret = check_cgroup_v1_frozen (cgroup_root, cur, is_ancestor, err);
+      if (UNLIKELY (ret < 0))
+        return ret;
+
+      slash = strrchr (cur, '/');
+      if (slash == NULL)
+        break;
+      *slash = '\0';
+      is_ancestor = true;
+    }
+
+  return 0;
+}
+
+/* Fail if the cgroup at CGROUP_PATH or any of its ancestors is frozen: a
+   process in a frozen cgroup cannot make any progress, so container creation
+   or exec would hang forever.  */
+int
+libcrun_cgroup_ensure_not_frozen (const char *cgroup_path, libcrun_error_t *err)
+{
+  int cgroup_mode;
+
+  cgroup_mode = libcrun_get_cgroup_mode (err);
+  if (UNLIKELY (cgroup_mode < 0))
+    return cgroup_mode;
+
+  return libcrun_cgroup_ensure_not_frozen_root (CGROUP_ROOT, cgroup_mode, cgroup_path, err);
 }
 
 #define CGROUP_KILL_WAIT_SEC 1

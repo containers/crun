@@ -90,6 +90,8 @@ write_cgroup_file (int dirfd, const char *name, const void *data, size_t len, li
 }
 
 int libcrun_cgroup_pause_unpause_path (const char *cgroup_path, const bool pause, libcrun_error_t *err);
+int libcrun_cgroup_ensure_not_frozen_root (const char *cgroup_root, int cgroup_mode, const char *cgroup_path,
+                                           libcrun_error_t *err);
 
 static inline uint64_t
 convert_shares_to_weight (uint64_t shares)

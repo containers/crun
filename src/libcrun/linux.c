@@ -8269,17 +8269,22 @@ libcrun_join_process (libcrun_context_t *context,
   if (path_has_dot_dot_component (sub_cgroup))
     return crun_make_error (err, 0, "invalid cgroup path `%s`: `..` components are not allowed", sub_cgroup);
 
-  /* The caller checked only the container cgroup, but a sub-cgroup is managed
-     by the container and the process would never run if it is frozen.  */
-  if (sub_cgroup && ! is_empty_string (status->cgroup_path))
+  /* Ensure the target cgroup (including any ancestor or sub-cgroup) is not
+     frozen before cloning into it, or the process would never run.  */
+  if (! is_empty_string (status->cgroup_path))
     {
       cleanup_free char *final_cgroup = NULL;
+      const char *target_cgroup = status->cgroup_path;
 
-      ret = append_paths (&final_cgroup, err, status->cgroup_path, sub_cgroup, NULL);
-      if (UNLIKELY (ret < 0))
-        return ret;
+      if (sub_cgroup)
+        {
+          ret = append_paths (&final_cgroup, err, status->cgroup_path, sub_cgroup, NULL);
+          if (UNLIKELY (ret < 0))
+            return ret;
+          target_cgroup = final_cgroup;
+        }
 
-      ret = libcrun_cgroup_ensure_not_frozen (final_cgroup, err);
+      ret = libcrun_cgroup_ensure_not_frozen (target_cgroup, err);
       if (UNLIKELY (ret < 0))
         return ret;
     }
