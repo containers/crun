@@ -1807,6 +1807,15 @@ container_init (void *args, char *notify_socket, int sync_socket, libcrun_error_
 
   if (entrypoint_args->custom_handler)
     {
+      /* This needs container->proc_fd, as the container can control its own /proc.  */
+      ret = libcrun_set_selinux_label (entrypoint_args->container, def->process, true, err);
+      if (UNLIKELY (ret < 0))
+        return ret;
+
+      ret = libcrun_set_apparmor_profile (entrypoint_args->container, def->process, true, err);
+      if (UNLIKELY (ret < 0))
+        return ret;
+
       /* Files marked with O_CLOEXEC are closed at execv time, so make sure they are closed now.
          This is a best effort operation, because the seccomp filter is already in place and it could
          stop some syscalls used by mark_or_close_fds_ge_than.
@@ -1839,14 +1848,6 @@ container_init (void *args, char *notify_socket, int sync_socket, libcrun_error_
           entrypoint_args->context->argv = NULL;
           entrypoint_args->context = NULL;
         }
-
-      ret = libcrun_set_selinux_label (entrypoint_args->container, def->process, true, err);
-      if (UNLIKELY (ret < 0))
-        return ret;
-
-      ret = libcrun_set_apparmor_profile (entrypoint_args->container, def->process, true, err);
-      if (UNLIKELY (ret < 0))
-        return ret;
 
       ret = entrypoint_args->custom_handler->vtable->run_func (entrypoint_args->custom_handler->cookie,
                                                                entrypoint_args->container,
