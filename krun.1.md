@@ -264,6 +264,12 @@ The following annotations are supported:
     **VIRGLRENDERER_RENDER_SERVER**, **/usr/libexec/virgl_render_server**
     must also be available.
 
+**krun.gpu_shm_mib**=*NUM*
+:   Size in MiB of the host memory window that virtio-gpu maps GPU
+    buffers into. Every host-visible buffer the guest maps must fit in
+    it. Requires **krun.gpu_flags**. If not set, libkrun's default of
+    8192 MiB applies.
+
 **krun.use_passt**=*NUM*
 :   When set to a value greater than 0, enable passt-based networking
     in the microVM. Note that passt runs inside the container's confinement,
