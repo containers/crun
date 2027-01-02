@@ -918,6 +918,115 @@ def test_seccomp_start_cpu_affinity():
             logger.info("cpu mask %s != 0-1", parts[1].strip())
     return -1
 
+def test_seccomp_numeric_syscall():
+    """Test that numeric syscall identifiers are accepted."""
+    conf = base_config()
+    add_all_namespaces(conf)
+    conf['process']['args'] = ['/init', 'true']
+    conf['annotations'] = {'run.oci.seccomp_fail_unknown_syscall': '1'}
+    conf['linux']['seccomp'] = {
+        'defaultAction': 'SCMP_ACT_ALLOW',
+        'syscalls': [{'names': ['1000'], 'action': 'SCMP_ACT_ERRNO'}]
+    }
+    try:
+        run_and_get_output(conf, hide_stderr=True)
+        return 0
+    except Exception as e:
+        logger.info("container failed to start with numeric syscall: %s", e)
+        return -1
+
+def test_seccomp_numeric_syscall_with_args():
+    """Test that numeric syscall identifiers work with argument conditions."""
+    conf = base_config()
+    add_all_namespaces(conf)
+    conf['process']['args'] = ['/init', 'true']
+    conf['annotations'] = {'run.oci.seccomp_fail_unknown_syscall': '1'}
+    conf['linux']['seccomp'] = {
+        'defaultAction': 'SCMP_ACT_ALLOW',
+        'syscalls': [{
+            'names': ['1000'],
+            'action': 'SCMP_ACT_ERRNO',
+            'args': [{'index': 0, 'value': 42, 'op': 'SCMP_CMP_NE'}]
+        }]
+    }
+    try:
+        run_and_get_output(conf, hide_stderr=True)
+        return 0
+    except Exception as e:
+        logger.info("container failed to start with numeric syscall and args: %s", e)
+        return -1
+
+def test_seccomp_numeric_syscall_invalid():
+    """Test that invalid numeric syscall identifiers are rejected."""
+    conf = base_config()
+    add_all_namespaces(conf)
+    conf['process']['args'] = ['/init', 'true']
+    conf['annotations'] = {'run.oci.seccomp_fail_unknown_syscall': '1'}
+    conf['linux']['seccomp'] = {
+        'defaultAction': 'SCMP_ACT_ALLOW',
+        'syscalls': [{'names': ['-1'], 'action': 'SCMP_ACT_ERRNO'}]
+    }
+    try:
+        run_and_get_output(conf, hide_stderr=True)
+        logger.info("container started with negative syscall number")
+        return -1
+    except Exception as e:
+        # Expected to fail with invalid syscall
+        return 0
+
+def test_seccomp_numeric_syscall_overflow():
+    """Test that numeric syscall identifiers exceeding INT_MAX are rejected."""
+    conf = base_config()
+    add_all_namespaces(conf)
+    conf['process']['args'] = ['/init', 'true']
+    conf['annotations'] = {'run.oci.seccomp_fail_unknown_syscall': '1'}
+    conf['linux']['seccomp'] = {
+        'defaultAction': 'SCMP_ACT_ALLOW',
+        'syscalls': [{'names': ['999999999999999999'], 'action': 'SCMP_ACT_ERRNO'}]
+    }
+    try:
+        run_and_get_output(conf, hide_stderr=True)
+        logger.info("container started with overflowed syscall number")
+        return -1
+    except Exception as e:
+        # Expected to fail with invalid syscall
+        return 0
+
+def test_seccomp_numeric_syscall_malformed():
+    """Test that malformed numeric strings fall back to name resolution."""
+    conf = base_config()
+    add_all_namespaces(conf)
+    conf['process']['args'] = ['/init', 'true']
+    conf['annotations'] = {'run.oci.seccomp_fail_unknown_syscall': '1'}
+    conf['linux']['seccomp'] = {
+        'defaultAction': 'SCMP_ACT_ALLOW',
+        'syscalls': [{'names': ['123abc'], 'action': 'SCMP_ACT_ERRNO'}]
+    }
+    try:
+        run_and_get_output(conf, hide_stderr=True)
+        logger.info("container started with malformed numeric string")
+        return -1
+    except Exception as e:
+        # Expected to fail with invalid syscall
+        return 0
+
+def test_seccomp_named_syscall_strict():
+    """Test that named syscalls still work with strict mode enabled."""
+    conf = base_config()
+    add_all_namespaces(conf)
+    conf['process']['args'] = ['/init', 'true']
+    conf['annotations'] = {'run.oci.seccomp_fail_unknown_syscall': '1'}
+    conf['linux']['seccomp'] = {
+        'defaultAction': 'SCMP_ACT_ALLOW',
+        'syscalls': [{'names': ['open'], 'action': 'SCMP_ACT_ERRNO'}]
+    }
+    try:
+        run_and_get_output(conf, hide_stderr=True)
+        return 0
+    except Exception as e:
+        logger.info("container failed to start with named syscall in strict mode: %s", e)
+        return -1
+
 all_tests = {
     "seccomp-listener": test_seccomp_listener,
     "seccomp-listener-exec": test_seccomp_listener_exec,
@@ -945,6 +1054,12 @@ all_tests = {
     "seccomp-invalid-flag": test_seccomp_invalid_flag,
     "seccomp-exec-missing-bpf": test_seccomp_exec_missing_bpf,
     "seccomp-start-cpu-affinity": test_seccomp_start_cpu_affinity,
+    "seccomp-numeric-syscall": test_seccomp_numeric_syscall,
+    "seccomp-numeric-syscall-with-args": test_seccomp_numeric_syscall_with_args,
+    "seccomp-numeric-syscall-invalid": test_seccomp_numeric_syscall_invalid,
+    "seccomp-numeric-syscall-overflow": test_seccomp_numeric_syscall_overflow,
+    "seccomp-numeric-syscall-malformed": test_seccomp_numeric_syscall_malformed,
+    "seccomp-named-syscall-strict": test_seccomp_named_syscall_strict,
 }
 
 if __name__ == "__main__":
