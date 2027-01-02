@@ -18,12 +18,13 @@ prepare:
       default-repository-priority: 75
       order: 35
 
-    # TODO: It's questionable if this upgrade is actually needed
+    # Needed for the packit build (added at order 40) where crun is already installed, as on Fedora:
+    # "how: install" does not upgrade it, and dnf of Rawhide keeps the packages of Fedora by default.
     - when: initiator == packit
       how: shell
       script: |
-        dnf -y upgrade --allowerasing
-      order: 36
+        dnf -y --setopt=allow_vendor_change=True upgrade --allowerasing
+      order: 41
 
     # TODO: Remove once https://issues.redhat.com/browse/RHEL-153064 is fixed.
     - when: distro == centos-stream-9
