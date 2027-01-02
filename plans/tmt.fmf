@@ -15,3 +15,12 @@ plan:
             provide: copr.repository:rhcontainerbot/podman-next
             # Higher priority value than the default 50 from the testing-farm artifacts
             default-repository-priority: 75
+          # EPEL can have a higher release of the same tmt version
+          - how: shell
+            order: 41
+            when: distro == centos-stream
+            script: dnf config-manager --save --setopt='*teemtee*.priority=75'
+          # As in main.fmf. Without it, dnf can also combine podman of podman-next with netavark of the distribution.
+          - how: shell
+            order: 42
+            script: dnf -y --setopt=allow_vendor_change=True upgrade --allowerasing
