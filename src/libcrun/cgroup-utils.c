@@ -952,8 +952,7 @@ libcrun_cgroup_ensure_not_frozen (const char *cgroup_path, libcrun_error_t *err)
 
 #define CGROUP_KILL_WAIT_SEC 1
 
-/* Watch cgroup.events of PATH, so that a later wait_cgroup_unpopulated does
-   not miss a change.  Return -1 if the watch cannot be set up.  */
+/* Watch cgroup.events of PATH.  Return -1 if the watch cannot be set up.  */
 static int
 watch_cgroup_events (const char *path)
 {
@@ -983,11 +982,14 @@ watch_cgroup_events (const char *path)
 }
 
 /* Wait up to a short timeout for the cgroup to have no processes left.
-   Return 1 if the cgroup is not populated anymore, 0 otherwise.  */
+   Return 1 if the cgroup is not populated anymore, 0 otherwise.
+   The kernel waits for a grace period when an inotify file descriptor that
+   has a watch is closed, so set up the watch only if it is needed.  */
 static int
-wait_cgroup_unpopulated (const char *path, int inotify_fd)
+wait_cgroup_unpopulated (const char *path)
 {
   cleanup_free char *events_file = NULL;
+  cleanup_close int inotify_fd = -1;
   libcrun_error_t tmp_err = NULL;
   struct timespec timeout = {
     .tv_sec = CGROUP_KILL_WAIT_SEC,
@@ -1006,7 +1008,7 @@ wait_cgroup_unpopulated (const char *path, int inotify_fd)
     {
       cleanup_free char *content = NULL;
       char buf[4096];
-      struct pollfd pfd = { .fd = inotify_fd, .events = POLLIN };
+      struct pollfd pfd = { .events = POLLIN };
 
       ret = read_all_file (events_file, &content, NULL, &tmp_err);
       if (UNLIKELY (ret < 0))
@@ -1018,6 +1020,17 @@ wait_cgroup_unpopulated (const char *path, int inotify_fd)
       if (strstr (content, "populated 0"))
         return 1;
 
+      if (inotify_fd < 0)
+        {
+          inotify_fd = watch_cgroup_events (path);
+          if (inotify_fd < 0)
+            return 0;
+
+          /* Read the file again, it could have changed before the watch.  */
+          continue;
+        }
+
+      pfd.fd = inotify_fd;
       ret = TEMP_FAILURE_RETRY (ppoll (&pfd, 1, &timeout, NULL));
       if (ret <= 0)
         return 0;
@@ -1031,7 +1044,6 @@ int
 cgroup_killall_path (const char *path, int signal, libcrun_error_t *err)
 {
   bool frozen = false;
-  cleanup_close int inotify_fd = -1;
   int ret;
   size_t i;
   cleanup_free pid_t *pids = NULL;
@@ -1052,10 +1064,8 @@ cgroup_killall_path (const char *path, int signal, libcrun_error_t *err)
       if (UNLIKELY (ret < 0))
         return ret;
 
-      inotify_fd = watch_cgroup_events (path);
-
       ret = write_cgroup_file (AT_FDCWD, kill_file, "1", 1, err);
-      if (ret >= 0 && inotify_fd >= 0 && wait_cgroup_unpopulated (path, inotify_fd))
+      if (ret >= 0 && wait_cgroup_unpopulated (path))
         return 0;
 
       if (UNLIKELY (ret < 0))
